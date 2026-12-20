@@ -1084,6 +1084,10 @@ function hasSizeControls(page: AgentPage): boolean {
   });
 }
 
+// Words that make a number a pack count or a measurement, not a clothing size. "In Stock" is not inches.
+const SIZE_COUNT_WORDS = "pairs?|packs?|pcs|pieces?|pk|count|ct";
+const SIZE_NOT_SIZE_WORDS = `${SIZE_COUNT_WORDS}|oz|ml|liters?|gb|tb|mb|inch(?:es)?|in(?!\\s+stock\\b)|ft|cm|mm|w|v|hz|mah|bit|cores?|threads?`;
+
 // How well an option or label names the size. 0 = no match; lower scores are better.
 // A range covers every size between its ends ("13-15" covers 14); "10-13" does not.
 function sizeOptionScore(text: string, size: string): number {
@@ -1092,7 +1096,7 @@ function sizeOptionScore(text: string, size: string): number {
   const target = Number(s);
   if (!raw || !s) return 0;
   const esc = escapeRe(s);
-  const countWord = "(?:pairs?|packs?|pcs|pieces?|pk|count|ct)";
+  const countWord = `(?:${SIZE_COUNT_WORDS})`;
   // A plain or labelled single size: "14", "US 14", "Size 14", "14 US".
   if (new RegExp(`^(?:(?:us|uk|eu)\\s+)?(?:size\\s+)?${esc}(?:\\s*(?:us|uk|eu))?$`).test(raw)) return 1;
   if (
@@ -1102,7 +1106,7 @@ function sizeOptionScore(text: string, size: string): number {
   )
     return 2;
   if (Number.isFinite(target)) {
-    const re = /(\d{1,2}(?:\.\d)?)\s*(?:[-–/]|to)\s*(\d{1,2}(?:\.\d)?)/g;
+    const re = /(\d{1,2}(?:\.\d)?)\s*(?:[-–]|to)\s*(\d{1,2}(?:\.\d)?)/g;
     let best = 0;
     for (let m = re.exec(raw); m; m = re.exec(raw)) {
       const a = Number(m[1]);
@@ -1121,17 +1125,17 @@ function sizeOptionScore(text: string, size: string): number {
 function isSizeOptionLabel(text: string, size: string): boolean {
   const raw = cleanText(text).toLowerCase();
   if (!raw || raw.length > 32 || sizeOptionScore(raw, size) === 0) return false;
-  return /^(?:(?:us|uk|eu|mens|men's|womens|women's|shoe|sock|size|sz)\s+)*\d{1,2}(?:\.\d)?(?:\s*(?:us|uk|eu))?(?:\s*(?:[-–/]|to)\s*\d{1,2}(?:\.\d)?(?:\s*(?:us|uk|eu))?)?$/.test(
+  return /^(?:(?:us|uk|eu|mens|men's|womens|women's|shoe|sock|size|sz)\s+)*\d{1,2}(?:\.\d)?(?:\s*(?:us|uk|eu))?(?:\s*(?:[-–]|to)\s*\d{1,2}(?:\.\d)?(?:\s*(?:us|uk|eu))?)?$/.test(
     raw,
   );
 }
 
-// A number range that covers the size ("13-15" for 14), but not a date or delivery range ("Dec 14-16").
+// A number range that covers the size ("13-15" for 14), but not a date or delivery range ("Dec 14-16", "12/14-12/16").
 function sizeRangeMatch(raw: string, size: string): boolean {
   const target = Number(normalizeLabel(size));
   if (!Number.isFinite(target)) return false;
   const text = cleanText(raw).toLowerCase();
-  const re = /(\d{1,2}(?:\.\d)?)\s*(?:[-–/]|to)\s*(\d{1,2}(?:\.\d)?)/g;
+  const re = /(\d{1,2}(?:\.\d)?)\s*(?:[-–]|to)\s*(\d{1,2}(?:\.\d)?)/g;
   for (let m = re.exec(text); m; m = re.exec(text)) {
     const a = Number(m[1]);
     const b = Number(m[2]);
@@ -1151,8 +1155,7 @@ function sizeLabelMatch(raw: string, size: string): boolean {
   const text = cleanText(raw).toLowerCase();
   if (!text) return false;
   const esc = escapeRe(s);
-  const notCount =
-    "(?!\\s*(?:pairs?|packs?|pcs|pieces?|count|ct|pk|oz|ml|liters?|gb|tb|mb|inch(?:es)?|in|ft|cm|mm|w|v|hz|mah|bit|cores?|threads?)\\b)";
+  const notCount = `(?!\\s*(?:${SIZE_NOT_SIZE_WORDS})\\b)`;
   return (
     new RegExp(`\\b(?:size|sz|shoe\\s+size|us|uk|eu)\\s*[:#-]?\\s*${esc}${notCount}\\b`, "i").test(text) ||
     new RegExp(`\\b${esc}\\s*(?:us|uk|eu)${notCount}\\b`, "i").test(text) ||

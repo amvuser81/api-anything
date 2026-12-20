@@ -572,6 +572,61 @@ describe("agent planner: Amazon size 14 socks", () => {
     assert.equal(decision.action.url, "https://www.amazon.com/dp/B0TRUE");
   });
 
+  test("Size 14 In Stock is a size match, not inches", () => {
+    const listingUrl = "https://www.amazon.com/s?k=size+14+socks";
+    const productUrl = "https://www.amazon.com/Merino-Socks/dp/B0STOCK";
+    const product = page({
+      url: productUrl,
+      title: "Merino Socks - Amazon.com",
+      text: "Merino Socks $12.99 Size 14 In Stock Add to Cart",
+      elements: [el({ id: "b1", name: "Add to Cart" })],
+    });
+    const history: AgentHistoryEntry[] = [
+      {
+        type: "action",
+        action: "navigate",
+        key: "site-search:amazon:size 14 socks",
+        ok: true,
+        url: "https://www.google.com/",
+        urlAfter: listingUrl,
+      },
+      { type: "action", action: "navigate", key: `nav:${productUrl}`, ok: true, url: listingUrl, urlAfter: productUrl },
+    ];
+    const decision = planAgentStep({ task, page: product, history, resolved: AMAZON });
+    assert.equal(decision.type, "question");
+    if (decision.type !== "question") return;
+    assert.equal(decision.question.kind, "confirm");
+    assert.match(decision.question.prompt, /to your cart/);
+  });
+
+  test("a slash date range is not a size range", () => {
+    const listingUrl = "https://www.amazon.com/s?k=size+14+socks";
+    const productUrl = "https://www.amazon.com/Ankle-Socks/dp/B0SLASH";
+    const product = page({
+      url: productUrl,
+      title: "Ankle Socks - Amazon.com",
+      text: "Ankle Socks $7.99 Final sale 12/14-12/16 In Stock Add to Cart",
+      elements: [el({ id: "b1", name: "Add to Cart" })],
+    });
+    const history: AgentHistoryEntry[] = [
+      {
+        type: "action",
+        action: "navigate",
+        key: "site-search:amazon:size 14 socks",
+        ok: true,
+        url: "https://www.google.com/",
+        urlAfter: listingUrl,
+      },
+      { type: "action", action: "navigate", key: `nav:${productUrl}`, ok: true, url: listingUrl, urlAfter: productUrl },
+    ];
+    const decision = planAgentStep({ task, page: product, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, listingUrl);
+  });
+
   test("a sock size range that covers the size is chosen", () => {
     const history: AgentHistoryEntry[] = [nav("https://www.amazon.com/dp/B0RANGE", "nav:B0RANGE")];
     const selectPage = page({
