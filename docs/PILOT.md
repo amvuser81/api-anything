@@ -62,7 +62,11 @@ details are in the side panel's **⚙ Settings**, which also lets you change the
 1. The side panel sends the task, a safe snapshot of the active tab (labels, roles, geometry and
    visible text; never field values), and the run history to `POST /api/agent/plan`.
 2. The server resolves a named site through api-anything's catalog and read-only search
-   operations; for example an installed search operation becomes the site's results URL. With no
+   operations. When the site has such an operation, the server calls it through api-anything,
+   once per site and query, and opens the item it picks directly in the tab: the best match for
+   the task, lowest price first. It opens the site's results URL instead when the operation
+   returns no usable item (a title and a link on the site), the call fails or takes more than
+   20 seconds, the task sets a distance limit, or the site has no such operation. With no
    named site, or when the site has no usable control, it uses Google search. Site-restricted
    Google queries (`site:domain …`) are the fallback when a named site does not open directly.
 3. The page snapshot is compared against the task: search fields are filled, result lists are
@@ -102,6 +106,11 @@ details are in the side panel's **⚙ Settings**, which also lets you change the
 
 ### Limits
 
+- The direct jump to an item needs a site spec with a read-only search operation that returns
+  item links. Amazon's bundled `search` operation does; eBay has no spec bundled or in the
+  registry, and Facebook's shared spec covers only the Ad Library (not Marketplace), so those
+  tasks use the site's own search page. The call runs in api-anything's own session, not your
+  Chrome tab, so results that depend on your login or location can differ.
 - The planner uses generic page heuristics. Very custom widgets, unusual result cards,
   multi-step booking flows, or sites that hide prices behind region dialogs may need you to
   finish in the visible tab.

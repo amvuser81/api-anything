@@ -162,6 +162,15 @@ export type AgentDecision =
   | { type: "done"; summary: string; say: string; note?: string }
   | { type: "error"; message: string; say: string };
 
+/** The item a site's api-anything read operation picked for the task, opened without a results page. */
+export interface SitePick {
+  url: string;
+  title: string;
+  price?: number;
+  currency?: string;
+  op: string;
+}
+
 export interface ResolvedSite {
   name: string;
   title?: string;
@@ -170,6 +179,7 @@ export interface ResolvedSite {
   domain: string;
   searchUrl?: string;
   opName?: string;
+  pick?: SitePick;
 }
 
 export interface AgentPlanInput {
@@ -283,7 +293,7 @@ function hasToken(haystack: string, token: string): boolean {
   return new RegExp(`(?:^|[^a-z0-9])${escapeRe(token)}s?(?:[^a-z0-9]|$)`, "i").test(haystack);
 }
 
-function tokenScore(tokens: string[], text: string): number {
+export function tokenScore(tokens: string[], text: string): number {
   if (!tokens.length) return 0;
   const hay = normalizeLabel(text);
   if (!hay) return 0;
@@ -301,7 +311,7 @@ function shortHash(value: string): string {
   return (hash >>> 0).toString(36);
 }
 
-function hostOf(url: string): string {
+export function hostOf(url: string): string {
   try {
     return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
   } catch {
@@ -309,7 +319,7 @@ function hostOf(url: string): string {
   }
 }
 
-function normalizeUrl(url: string): string {
+export function normalizeUrl(url: string): string {
   try {
     const parsed = new URL(url);
     parsed.hash = "";
@@ -333,7 +343,7 @@ function normalizeUrl(url: string): string {
   }
 }
 
-function hostMatches(host: string, target: string): boolean {
+export function hostMatches(host: string, target: string): boolean {
   const h = host.toLowerCase().replace(/^www\./, "");
   const t = target.toLowerCase().replace(/^www\./, "");
   return h === t || h.endsWith(`.${t}`) || t.endsWith(`.${h}`);
@@ -379,7 +389,7 @@ const SITE_STOP_WORDS = new Set([
   "sale",
 ]);
 
-function stripSitePhrase(text: string): { site?: string; siteUrl?: string; rest: string } {
+function stripSitePhrase(text: string, siteNames?: string[]): { site?: string; siteUrl?: string; rest: string } {
   let rest = ` ${cleanText(text)} `;
   const urlMatch = /https?:\/\/[^\s<>"']+/i.exec(rest);
   if (urlMatch) {
@@ -420,6 +430,13 @@ function stripSitePhrase(text: string): { site?: string; siteUrl?: string; rest:
     rest = `${rest.slice(0, hit.index)} ${rest.slice(hit.index + hit[0].length)} `.replace(/\s+/g, " ");
     return { site: candidate, rest: cleanText(rest) };
   }
+  // "amazon cheapest diesel heater": a leading word that names an api-anything site, then the query.
+  const compact = (value: string) => normalizeLabel(value).replace(/ /g, "");
+  const known = new Set((siteNames ?? []).map(compact).filter(Boolean));
+  const lead = /^([a-z][a-z0-9-]{1,30})[\s,:]+(\S[\s\S]*)$/i.exec(cleanText(rest));
+  if (lead && known.has(compact(lead[1]!)) && !SITE_STOP_WORDS.has(lead[1]!.toLowerCase())) {
+    return { site: lead[1]!.toLowerCase(), rest: cleanText(lead[2]) };
+  }
   return { rest: cleanText(rest) };
 }
 
@@ -443,10 +460,10 @@ function cleanQuery(raw: string): string {
 }
 
 /** Turn a natural-language request into the small structured task the planner uses. */
-export function parseAgentTask(text: string, _opts: { now?: Date } = {}): AgentTask {
+export function parseAgentTask(text: string, opts: { now?: Date; siteNames?: string[] } = {}): AgentTask {
   const original = cleanText(text);
   const lower = original.toLowerCase();
-  const siteInfo = stripSitePhrase(original);
+  const siteInfo = stripSitePhrase(original, opts.siteNames);
   const rest = siteInfo.rest;
 
   const withinMatch =
@@ -690,7 +707,7 @@ export function isSecurityCheck(page: AgentPage): boolean {
   );
 }
 
-function parsePriceAndCurrency(text: string): { price?: number; currency?: string } {
+export function parsePriceAndCurrency(text: string): { price?: number; currency?: string } {
   const m =
     /(?:US\$|USD\s*|\$|€|£)\s*([\d,]+(?:\.\d{1,2})?)/i.exec(text) ??
     /([\d,]+(?:\.\d{1,2})?)\s*(USD|EUR|GBP|CAD|AUD)/i.exec(text);
@@ -713,7 +730,7 @@ function parseDistance(text: string): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function formatPrice(price: number, currency = "USD"): string {
+export function formatPrice(price: number, currency = "USD"): string {
   try {
     return new Intl.NumberFormat("en-US", {
       style: "currency",
@@ -746,7 +763,7 @@ function itemFromElement(el: AgentElement, pageHost: string): AgentItem | undefi
   };
 }
 
-function isRootHref(href: string | undefined): boolean {
+export function isRootHref(href: string | undefined): boolean {
   if (!href) return false;
   try {
     const u = new URL(href);
@@ -1149,7 +1166,7 @@ function sizeRangeMatch(raw: string, size: string): boolean {
 }
 
 // A size label such as "Size 14", "US 14" or a size range ("13-15"). Counts like "14 pairs" are not a size.
-function sizeLabelMatch(raw: string, size: string): boolean {
+export function sizeLabelMatch(raw: string, size: string): boolean {
   const s = normalizeLabel(size);
   if (!s) return false;
   const text = cleanText(raw).toLowerCase();
@@ -1164,7 +1181,7 @@ function sizeLabelMatch(raw: string, size: string): boolean {
 }
 
 // The size number used as a pack count: "14 pairs", "14-pack".
-function sizeCountMention(raw: string, size: string): boolean {
+export function sizeCountMention(raw: string, size: string): boolean {
   const s = normalizeLabel(size);
   if (!s) return false;
   const esc = escapeRe(s);
@@ -1175,7 +1192,7 @@ const DETAIL_PATH_RE =
   /(?:^|\/)(?:dp|gp\/product|product|products|product-reviews|item|items|listing|listings|offer|offers|view|details?)(?:\/|$)/i;
 
 /** A single product or listing page, not a search/browse results page. */
-function isDetailPath(url: string): boolean {
+export function isDetailPath(url: string): boolean {
   let path = "";
   try {
     path = new URL(url).pathname;
@@ -1183,6 +1200,12 @@ function isDetailPath(url: string): boolean {
     // keep empty path
   }
   return DETAIL_PATH_RE.test(path);
+}
+
+/** Whether the page is on the resolved site (its base host or one of its hosts). */
+export function onSitePage(url: string, resolved: Pick<ResolvedSite, "baseUrl" | "hosts">): boolean {
+  const host = hostOf(url);
+  return hostMatches(host, hostOf(resolved.baseUrl)) || resolved.hosts.some((h) => hostMatches(host, h));
 }
 
 function findSizeAction(
@@ -1402,10 +1425,16 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
   const attempted = (key: string): boolean => actions.some((a) => a.key === key) || blocked(key);
   const pageHost = hostOf(page.url);
   const onSearch = isSearchPage(page, searchUrlTemplate);
-  const onSite = Boolean(
-    resolved &&
-      (hostMatches(pageHost, hostOf(resolved.baseUrl)) || resolved.hosts.some((h) => hostMatches(pageHost, h))),
-  );
+  const onSite = Boolean(resolved && onSitePage(page.url, resolved));
+  const pickNavigate = (site: ResolvedSite, pick: SitePick, key: string): AgentDecision => {
+    const price = pick.price !== undefined ? ` · ${formatPrice(pick.price, pick.currency)}` : "";
+    return {
+      type: "action",
+      action: { kind: "navigate", url: pick.url, key, say: `Opening ${pick.title}.` },
+      say: `Opening ${pick.title}${pick.price !== undefined ? `, ${formatPrice(pick.price, pick.currency)}` : ""}.`,
+      note: `api-anything ${site.name}.${pick.op} found “${pick.title}”${price}. Opening it directly.`,
+    };
+  };
   const siteTargetHosts = resolved ? [hostOf(resolved.baseUrl), ...resolved.hosts] : [];
   // Search-engine results that belong to the named site: step 5 opens one instead of the site home.
   const siteResults =
@@ -1481,11 +1510,18 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
 
   /* 4. First navigation: named site or Google. On a search-results page, step 5 picks a site result first when one is there. */
   if (resolved && !onSite && siteResults.length === 0) {
+    // An item picked by the site's api-anything read operation opens directly, before any results page.
+    const pick = resolved.pick && task.query && task.action !== "open" ? resolved.pick : undefined;
+    const pickKey = pick ? `site-pick:${resolved.name}:${task.query}` : "";
+    if (pick && !attempted(pickKey)) return pickNavigate(resolved, pick, pickKey);
     const directSearch = resolved.searchUrl && task.query && task.action !== "open";
     const target = directSearch ? resolved.searchUrl! : resolved.baseUrl;
     const navKey = directSearch ? `site-search:${resolved.name}:${task.query}` : `site:${resolved.baseUrl}`;
     const triedSiteNav = actions.some(
-      (a) => a.action === "navigate" && (a.key?.startsWith("site:") || a.key?.startsWith("site-search:")) && a.ok,
+      (a) =>
+        a.action === "navigate" &&
+        (a.key?.startsWith("site:") || a.key?.startsWith("site-search:") || a.key?.startsWith("site-pick:")) &&
+        a.ok,
     );
     if (!attempted(navKey) && !(triedSiteNav && onSite)) {
       return {
@@ -1684,6 +1720,15 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
         },
         say: `Choosing ${consent.name} on the cookie notice.`,
       };
+    }
+  }
+
+  /* 7b. api-anything pick on the site: a home or results page opens the picked item instead of searching again */
+  if (resolved?.pick && task.query && task.action !== "open" && onSite && !isDetailPath(page.url)) {
+    const pick = resolved.pick;
+    const pickKey = `site-pick:${resolved.name}:${task.query}`;
+    if (normalizeUrl(pick.url) !== normalizeUrl(page.url) && !attempted(pickKey)) {
+      return pickNavigate(resolved, pick, pickKey);
     }
   }
 

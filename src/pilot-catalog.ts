@@ -329,5 +329,15 @@ export function createPilotCatalog(): PilotCatalog {
     return base;
   };
 
-  return { context, lookup, install, operations, call, guide, recordGuide, pageUrl };
+  const names = (): string[] => {
+    const out: string[] = [];
+    for (const item of listResolved()) {
+      if (!("resolved" in item)) continue;
+      out.push(item.resolved.site.name);
+      if (item.resolved.site.displayName) out.push(item.resolved.site.displayName);
+    }
+    return out;
+  };
+
+  return { context, lookup, names, install, operations, call, guide, recordGuide, pageUrl };
 }

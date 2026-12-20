@@ -22,6 +22,7 @@ import {
   type ResolvedSite,
 } from "../src/agent.js";
 import { createNoOcrEngine, type OcrEngine, ocrStatus, verifyClickWithOcr } from "../src/agent-ocr.js";
+import { pickFromResult } from "../src/agent-pick.js";
 import { AgentEngine, EXTENSION_ID, EXTENSION_ORIGIN, serveAgent } from "../src/agent-serve.js";
 import type { PilotCatalog, PilotOperationInfo, PilotSiteCandidate } from "../src/pilot.js";
 
@@ -1821,5 +1822,306 @@ describe("extension manifest and server", () => {
     } finally {
       await served.close();
     }
+  });
+});
+
+describe("agent pick from an api-anything result", () => {
+  const opts = { baseUrl: "https://www.amazon.com", hosts: ["amazon.com"], opName: "search" };
+
+  test("picks the cheapest phrase-matching item and skips other hosts", () => {
+    const task = parseAgentTask("find the cheapest diesel heater on amazon");
+    const pick = pickFromResult(
+      [
+        {
+          asin: "B1",
+          title: "Engine Block Heater for 1995-2003 F250 F350 F450 7.3L V8 Diesel",
+          price: "$52.99",
+          url: "https://www.amazon.com/Engine-Block-Heater/dp/B1/ref=sr_1_7",
+        },
+        {
+          asin: "B2",
+          title: "VEVOR Diesel Heater 12V 5L Fuel Tank, 8KW, Basic, Orange",
+          price: "$76.25",
+          url: "https://www.amazon.com/VEVOR-Diesel-Heater/dp/B2/ref=sr_1_4",
+        },
+        {
+          asin: "B3",
+          title: "VEVOR 8KW Diesel Heater with Bluetooth App Control",
+          price: "$90.90",
+          url: "https://www.amazon.com/VEVOR-8KW-Heater/dp/B3",
+        },
+        {
+          asin: "B4",
+          title: "Diesel Heater on another site",
+          price: "$10.00",
+          url: "https://evil.example/diesel-heater",
+        },
+      ],
+      task,
+      opts,
+    );
+    assert.equal(pick?.url, "https://www.amazon.com/VEVOR-Diesel-Heater/dp/B2/ref=sr_1_4");
+    assert.equal(pick?.price, 76.25);
+    assert.equal(pick?.currency, "USD");
+    assert.equal(pick?.op, "search");
+  });
+
+  test("reads nested lists and relative links, and drops root or script links", () => {
+    const task = parseAgentTask("find merino socks on amazon");
+    const pick = pickFromResult(
+      {
+        results: {
+          items: [
+            { name: "Merino Socks", href: "/" },
+            { name: "Merino Socks", href: "javascript:void(0)" },
+            { name: "Merino Socks", href: "/dp/B1" },
+          ],
+        },
+      },
+      task,
+      opts,
+    );
+    assert.equal(pick?.url, "https://www.amazon.com/dp/B1");
+    assert.equal(pick?.price, undefined);
+  });
+
+  test("prefers a size label over a same-number pack count and respects a budget", () => {
+    const task = parseAgentTask("find size 14 socks under $20 on amazon");
+    assert.equal(task.maxPrice, 20);
+    assert.equal(task.size, "14");
+    const pick = pickFromResult(
+      [
+        { title: "14 Pairs Mens Ankle Socks", price: "$7.19", url: "https://www.amazon.com/dp/B1" },
+        { title: "Merino Wool Socks Size 14", price: "$29.99", url: "https://www.amazon.com/dp/B3" },
+        { title: "Cotton Crew Socks Size 14", price: "$9.50", url: "https://www.amazon.com/dp/B2" },
+      ],
+      task,
+      opts,
+    );
+    assert.equal(pick?.url, "https://www.amazon.com/dp/B2");
+  });
+
+  test("leaves distance tasks to the site's results page", () => {
+    const task = parseAgentTask("find a 3060 pc within 100 miles on facebook");
+    const pick = pickFromResult(
+      [{ title: "3060 PC", price: "$525", url: "https://www.facebook.com/marketplace/item/1" }],
+      task,
+      { baseUrl: "https://www.facebook.com", hosts: ["facebook.com"], opName: "search" },
+    );
+    assert.equal(pick, undefined);
+  });
+});
+
+describe("agent planner: direct jump to the api-anything pick", () => {
+  const searchUrl = "https://www.amazon.com/s?k=diesel+heater&page=1";
+  const pick = {
+    url: "https://www.amazon.com/VEVOR-Diesel-Heater/dp/B2",
+    title: "VEVOR Diesel Heater 12V 5L Fuel Tank, 8KW, Basic, Orange",
+    price: 76.25,
+    currency: "USD",
+    op: "search",
+  };
+  const task = parseAgentTask("find the cheapest diesel heater on amazon");
+  const resolved: ResolvedSite = { ...AMAZON, searchUrl, opName: "search", pick };
+
+  test("opens the picked item from another page instead of the results page", () => {
+    const decision = planAgentStep({
+      task,
+      page: page({ url: "https://www.google.com/" }),
+      history: [],
+      resolved,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action" || decision.action.kind !== "navigate") return assert.fail("expected a navigate");
+    assert.equal(decision.action.url, pick.url);
+    assert.equal(decision.action.key, "site-pick:amazon:diesel heater");
+    assert.match(decision.note ?? "", /api-anything amazon\.search found “VEVOR Diesel Heater/);
+    assert.match(decision.note ?? "", /\$76\.25\. Opening it directly\./);
+  });
+
+  test("opens the picked item from the site's home page, but not from an open item page", () => {
+    const home = planAgentStep({
+      task,
+      page: page({ url: "https://www.amazon.com/" }),
+      history: [],
+      resolved,
+    });
+    assert.equal(home.type, "action");
+    if (home.type === "action" && home.action.kind === "navigate") assert.equal(home.action.url, pick.url);
+    else assert.fail("expected a navigate to the pick");
+
+    const product = planAgentStep({
+      task,
+      page: page({
+        url: "https://www.amazon.com/Some-Other-Heater/dp/B9",
+        title: "Some Other Diesel Heater - Amazon.com",
+        text: "Some Other Diesel Heater $88.00",
+      }),
+      history: [],
+      resolved,
+    });
+    assert.equal(product.type, "done");
+  });
+
+  test("falls back to the site's search URL when the pick was already tried and did not open", () => {
+    const decision = planAgentStep({
+      task,
+      page: page({ url: "https://www.google.com/" }),
+      history: [nav("https://www.google.com/", "site-pick:amazon:diesel heater")],
+      resolved,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action" || decision.action.kind !== "navigate") return assert.fail("expected a navigate");
+    assert.equal(decision.action.url, searchUrl);
+    assert.equal(decision.action.key, "site-search:amazon:diesel heater");
+  });
+
+  test("does not use the pick for an open task", () => {
+    const decision = planAgentStep({
+      task: parseAgentTask("go to amazon"),
+      page: page({ url: "https://www.google.com/" }),
+      history: [],
+      resolved,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type === "action" && decision.action.kind === "navigate") {
+      assert.equal(decision.action.url, "https://www.amazon.com");
+    } else {
+      assert.fail("expected a navigate to the site");
+    }
+  });
+
+  test("keeps a bare leading site name as a site only when it is a known site", () => {
+    const names = ["amazon", "Amazon"];
+    const known = parseAgentTask("amazon cheapest diesel heater", { siteNames: names });
+    assert.equal(known.site, "amazon");
+    assert.equal(known.query, "diesel heater");
+    const unknown = parseAgentTask("ebay cheapest diesel heater", { siteNames: names });
+    assert.equal(unknown.site, undefined);
+    assert.equal(unknown.query, "ebay diesel heater");
+    assert.equal(parseAgentTask("amazon", { siteNames: names }).site, undefined);
+  });
+});
+
+describe("AgentEngine: api-anything pick", () => {
+  const ops: PilotOperationInfo[] = [
+    {
+      name: "search",
+      description: "Search Amazon.com products",
+      readOnly: true,
+      triggerUrl: "https://www.amazon.com/s?k={k}&page={page}",
+      params: [
+        { name: "k", type: "string", required: true, description: "Search keywords" },
+        { name: "page", type: "string", required: false, default: "1" },
+      ],
+    },
+  ];
+  const site = {
+    lookup: async (): Promise<PilotSiteCandidate[]> => [
+      { site: "amazon", title: "Amazon", baseUrl: "https://www.amazon.com", hosts: ["amazon.com"] },
+    ],
+    operations: () => ops,
+  };
+  const items = [
+    {
+      asin: "B1",
+      title: "Engine Block Heater for 1995-2003 F250 F350 F450 7.3L V8 Diesel",
+      price: "$52.99",
+      url: "https://www.amazon.com/Engine-Block-Heater/dp/B1/ref=sr_1_7",
+    },
+    {
+      asin: "B2",
+      title: "VEVOR Diesel Heater 12V 5L Fuel Tank, 8KW, Basic, Orange",
+      price: "$76.25",
+      url: "https://www.amazon.com/VEVOR-Diesel-Heater/dp/B2/ref=sr_1_4",
+    },
+  ];
+
+  test("calls the site operation once per query and opens the picked item", async () => {
+    const calls: { site: string; op: string; args: Record<string, unknown> }[] = [];
+    const catalog = {
+      ...site,
+      names: () => ["amazon", "Amazon"],
+      call: async (siteName: string, op: string, args: Record<string, unknown>) => {
+        calls.push({ site: siteName, op, args });
+        return { ok: true, data: items };
+      },
+    } as unknown as PilotCatalog;
+    const engine = new AgentEngine({ catalog, ocr: createNoOcrEngine() });
+    const google = page({ url: "https://www.google.com/" });
+    // A bare site name first, as in "amazon cheapest diesel heater".
+    const first = await engine.plan("amazon cheapest diesel heater", google, []);
+    assert.equal(first.task.site, "amazon");
+    assert.equal(first.task.query, "diesel heater");
+    assert.equal(first.decision.type, "action");
+    if (first.decision.type !== "action" || first.decision.action.kind !== "navigate")
+      return assert.fail("expected a navigate");
+    assert.equal(first.decision.action.url, "https://www.amazon.com/VEVOR-Diesel-Heater/dp/B2/ref=sr_1_4");
+    assert.equal(first.decision.action.key, "site-pick:amazon:diesel heater");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], { site: "amazon", op: "search", args: { page: "1", k: "diesel heater" } });
+
+    // The item page opens next; the same query does not call the site again.
+    const product = page({
+      url: "https://www.amazon.com/VEVOR-Diesel-Heater/dp/B2/ref=sr_1_4",
+      title: "VEVOR Diesel Heater 12V 5L Fuel Tank, 8KW, Basic, Orange - Amazon.com",
+      text: "VEVOR Diesel Heater 12V 5L Fuel Tank, 8KW, Basic, Orange $76.25 In Stock",
+    });
+    const second = await engine.plan("amazon cheapest diesel heater", product, [
+      nav(product.url, "site-pick:amazon:diesel heater"),
+    ]);
+    assert.equal(calls.length, 1);
+    assert.equal(second.decision.type, "done");
+    if (second.decision.type === "done") {
+      assert.match(second.decision.summary, /Opened “VEVOR Diesel Heater/);
+      assert.match(second.decision.summary, /\$76\.25/);
+    }
+  });
+
+  test("falls back to the site's results URL when the call fails or there is no item", async () => {
+    let calls = 0;
+    const failing = {
+      ...site,
+      call: async () => {
+        calls += 1;
+        return { ok: false, reason: "tier 1 was blocked" };
+      },
+    } as unknown as PilotCatalog;
+    const engine = new AgentEngine({ catalog: failing, ocr: createNoOcrEngine() });
+    const res = await engine.plan(
+      "find the cheapest diesel heater on amazon",
+      page({ url: "https://www.google.com/" }),
+      [],
+    );
+    assert.equal(res.decision.type, "action");
+    if (res.decision.type === "action" && res.decision.action.kind === "navigate") {
+      assert.equal(res.decision.action.url, "https://www.amazon.com/s?k=diesel%20heater&page=1");
+      assert.equal(res.decision.action.key, "site-search:amazon:diesel heater");
+    } else {
+      assert.fail("expected a navigate to the search URL");
+    }
+    // A failed answer is remembered too: the next step does not call the site again.
+    await engine.plan("find the cheapest diesel heater on amazon", page({ url: "https://www.google.com/" }), []);
+    assert.equal(calls, 1);
+  });
+
+  test("does not call the site when the tab is already on its item page or the task is open", async () => {
+    let calls = 0;
+    const catalog = {
+      ...site,
+      call: async () => {
+        calls += 1;
+        return { ok: true, data: items };
+      },
+    } as unknown as PilotCatalog;
+    const engine = new AgentEngine({ catalog, ocr: createNoOcrEngine() });
+    const product = page({
+      url: "https://www.amazon.com/Some-Other-Heater/dp/B9",
+      title: "Some Other Diesel Heater - Amazon.com",
+      text: "Some Other Diesel Heater $88.00",
+    });
+    await engine.plan("find the cheapest diesel heater on amazon", product, []);
+    await engine.plan("go to amazon", product, []);
+    assert.equal(calls, 0);
   });
 });

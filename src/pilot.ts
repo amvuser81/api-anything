@@ -204,6 +204,8 @@ export interface PilotCallResult {
 export interface PilotCatalog {
   context(query: string, kind: TaskKind): Promise<PilotSiteCandidate[]> | PilotSiteCandidate[];
   lookup(text: string): Promise<PilotSiteCandidate[]> | PilotSiteCandidate[];
+  /** Names a task may start with: installed and bundled site names and display names. */
+  names?(): string[];
   install?(site: string): Promise<PilotSiteCandidate | undefined>;
   operations(site: string): PilotOperationInfo[];
   call(site: string, op: string, args: Record<string, unknown>): Promise<PilotCallResult>;

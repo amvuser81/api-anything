@@ -19,13 +19,17 @@ import {
   type AgentVerification,
   type AgentViewport,
   DEFAULT_SEARCH_URL,
+  isDetailPath,
+  onSitePage,
   parseAgentTask,
   planAgentStep,
   type ResolvedSite,
+  type SitePick,
 } from "./agent.js";
 import { defaultOcrEngine, type OcrEngine, ocrStatus, verifyClickWithOcr } from "./agent-ocr.js";
+import { pickFromResult } from "./agent-pick.js";
 import { bearerAuth, HttpError, loopbackGuard, requestHost, requestOrigin } from "./http-guard.js";
-import type { PilotCatalog, PilotOperationInfo } from "./pilot.js";
+import type { PilotCallResult, PilotCatalog, PilotOperationInfo } from "./pilot.js";
 import { createPilotCatalog } from "./pilot-catalog.js";
 import { fillTemplate } from "./pilot-parse.js";
 import { VERSION } from "./version.js";
@@ -37,6 +41,8 @@ export const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 const HOST = "127.0.0.1";
 const PLAN_BODY_MAX = 1024 * 1024;
 const VERIFY_BODY_MAX = 10 * 1024 * 1024;
+// A site call can climb to api-anything's browser tier; past this the step falls back to the site page.
+const PICK_TIMEOUT_MS = 20_000;
 
 export interface AgentEngineOptions {
   catalog?: PilotCatalog;
@@ -51,6 +57,8 @@ export class AgentEngine {
   private searchUrl: string;
   private now: () => Date;
   private siteCache = new Map<string, Promise<ResolvedSite | undefined>>();
+  private pickCache = new Map<string, Promise<SitePick | undefined>>();
+  private siteNames?: string[];
 
   constructor(opts: AgentEngineOptions = {}) {
     this.catalog = opts.catalog ?? createPilotCatalog();
@@ -68,19 +76,88 @@ export class AgentEngine {
     page: AgentPage,
     history: AgentHistoryEntry[],
   ): Promise<{ decision: AgentDecision; task: AgentTask }> {
-    const task = parseAgentTask(text, { now: this.now() });
+    if (!this.siteNames) {
+      try {
+        this.siteNames = this.catalog.names?.() ?? [];
+      } catch {
+        this.siteNames = [];
+      }
+    }
+    // A task may start with a site's own name ("amazon cheapest diesel heater"); only known sites count.
+    const task = parseAgentTask(text, {
+      now: this.now(),
+      ...(this.siteNames.length ? { siteNames: this.siteNames } : {}),
+    });
     if (task.site || task.siteUrl) {
       const resolved = await this.resolveSite(task);
       if (resolved) {
         task.siteUrl = task.siteUrl ?? resolved.baseUrl;
         task.siteName = task.siteName ?? resolved.title ?? resolved.name;
+        const pick = await this.findPick(task, resolved, page);
         return {
-          decision: planAgentStep({ task, page, history, resolved, searchUrl: this.searchUrl }),
+          decision: planAgentStep({
+            task,
+            page,
+            history,
+            resolved: pick ? { ...resolved, pick } : resolved,
+            searchUrl: this.searchUrl,
+          }),
           task,
         };
       }
     }
     return { decision: planAgentStep({ task, page, history, searchUrl: this.searchUrl }), task };
+  }
+
+  /**
+   * The item the site's read-only search operation picks for this task, from one api-anything call
+   * per site and query. Undefined when the site has no such operation, the call fails or times out,
+   * or the task keeps to the site's results page (distance limits, an already open item page).
+   */
+  private findPick(task: AgentTask, resolved: ResolvedSite, page: AgentPage): Promise<SitePick | undefined> {
+    if (!resolved.opName || !task.query || task.action === "open") return Promise.resolve(undefined);
+    if (onSitePage(page.url, resolved) && isDetailPath(page.url)) return Promise.resolve(undefined);
+    // The pick depends on the budget and size too, so each set of limits gets its own answer.
+    const limits = `${task.size ?? ""}|${task.maxPrice ?? ""}|${task.withinMiles ?? ""}`;
+    const key = `${resolved.name}|${resolved.opName}|${task.query.toLowerCase()}|${limits}`;
+    let pending = this.pickCache.get(key);
+    if (!pending) {
+      pending = this.callPick(task, resolved).catch(() => undefined);
+      this.pickCache.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async callPick(task: AgentTask, resolved: ResolvedSite): Promise<SitePick | undefined> {
+    let op: PilotOperationInfo | undefined;
+    try {
+      op = this.catalog.operations(resolved.name).find((o) => o.name === resolved.opName);
+    } catch {
+      return undefined;
+    }
+    if (!op?.readOnly) return undefined;
+    const search = pickSearchOperation([op], task.query);
+    if (!search) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        this.catalog.call(resolved.name, op.name, search.args),
+        new Promise<PilotCallResult>((resolve) => {
+          timer = setTimeout(() => resolve({ ok: false, reason: "the api-anything call timed out" }), PICK_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      if (!result?.ok) return undefined;
+      return pickFromResult(result.data, task, {
+        baseUrl: resolved.baseUrl,
+        hosts: resolved.hosts,
+        opName: op.name,
+      });
+    } catch {
+      return undefined;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async verify(input: {
@@ -179,7 +256,7 @@ export class AgentEngine {
 function pickSearchOperation(
   operations: PilotOperationInfo[],
   query: string,
-): { name: string; url: string } | undefined {
+): { name: string; url: string; args: Record<string, unknown> } | undefined {
   for (const op of operations) {
     if (!op.readOnly || !op.triggerUrl) continue;
     const name = op.name.toLowerCase();
@@ -206,7 +283,7 @@ function pickSearchOperation(
     if (/\{[^{}]+\}/.test(filled)) continue;
     try {
       const url = new URL(filled, op.triggerUrl).href;
-      return { name: op.name, url };
+      return { name: op.name, url, args };
     } catch {
       // try the next operation
     }

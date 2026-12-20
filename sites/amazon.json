@@ -66,7 +66,8 @@
           "fields": {
             "asin": "@data-asin",
             "title": "h2.a-text-normal",
-            "price": ".a-price .a-offscreen"
+            "price": ".a-price .a-offscreen",
+            "url": "a.a-link-normal@href"
           }
         }
       },
