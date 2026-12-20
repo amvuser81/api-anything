@@ -105,8 +105,9 @@ details are in the side panel's **⚙ Settings**, which also lets you change the
 - The planner uses generic page heuristics. Very custom widgets, unusual result cards,
   multi-step booking flows, or sites that hide prices behind region dialogs may need you to
   finish in the visible tab.
-- CAPTCHAs and bot challenges are not solved; the agent pauses so you can clear them, then
-  continues after you answer.
+- CAPTCHAs and bot challenges are not solved or ticked by the agent. When one appears the agent
+  pauses and waits while you clear it yourself in Chrome; it notices when the check is gone and
+  continues automatically, or you can choose “I cleared it”.
 - The planner handles common English phrasings; an unmatched phrase produces a clear stop or a
   question rather than an invented action.
 - `--headless` and `--origin` are standalone-pilot flags and are ignored in extension mode.

@@ -612,8 +612,20 @@ export async function serveAgent(o: AgentServeOptions = {}): Promise<AgentServed
       const page = sanitizePage(body.page);
       const history = sanitizeHistory(body.history);
       const { decision, task } = await engine.plan(body.task, page, history);
+      // A probe only checks whether a pause (such as a security check) still applies; it is not a step.
+      if (body.probe === true) {
+        sendJson(res, 200, { ok: true, decision, task }, extra);
+        return;
+      }
+      let where = page.url;
+      try {
+        const u = new URL(page.url);
+        where = `${u.host}${u.pathname === "/" ? "" : u.pathname}`;
+      } catch {
+        // keep the raw url
+      }
       log(
-        `agent: ${decision.type}${decision.type === "action" ? ` ${decision.action.kind}` : ""} · ${task.action} “${task.query || task.text.slice(0, 80)}” · ${new URL(page.url).host}`,
+        `agent: ${decision.type}${decision.type === "action" ? ` ${decision.action.kind}` : ""} · ${task.action} “${task.query || task.text.slice(0, 80)}” · ${where}`,
       );
       sendJson(res, 200, { ok: true, decision, task }, extra);
       return;

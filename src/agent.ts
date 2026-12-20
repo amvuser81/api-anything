@@ -313,8 +313,16 @@ function normalizeUrl(url: string): string {
   try {
     const parsed = new URL(url);
     parsed.hash = "";
+    // A path segment such as "/ref=sr_1_11" only records where the click came from.
+    parsed.pathname = parsed.pathname.replace(/\/ref=[^/]+/gi, "");
     for (const key of [...parsed.searchParams.keys()]) {
-      if (/^(utm_|gclid|fbclid|ref_|pd_rd_|pf_rd_|psc|th|keywords)/i.test(key)) parsed.searchParams.delete(key);
+      // Tracking and session parameters never change which page this is.
+      if (
+        /^(?:utm_|gclid$|fbclid$|msclkid$|ref(?:_|$)|pd_rd_|pf_rd_|psc$|th$|keywords?$|dib(?:_tag)?$|qid$|sr$|spc$|sp$|sp_csd$|crid$|smid$|content-id$|tracking$|referral_|__tn__|__cft__|mibextid$|rdid$|share_url$|tag$|linkcode$|creativeasin$|ascsubtag$)/i.test(
+          key,
+        )
+      )
+        parsed.searchParams.delete(key);
     }
     let out = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "") || "/"}`;
     const qs = parsed.searchParams.toString();
@@ -738,11 +746,22 @@ function itemFromElement(el: AgentElement, pageHost: string): AgentItem | undefi
   };
 }
 
+function isRootHref(href: string | undefined): boolean {
+  if (!href) return false;
+  try {
+    const u = new URL(href);
+    return (u.pathname === "/" || u.pathname === "") && !u.search && !u.hash;
+  } catch {
+    return false;
+  }
+}
+
 function candidatesOf(page: AgentPage): AgentItem[] {
   const out: AgentItem[] = [];
   const seen = new Set<string>();
   const add = (item: AgentItem | undefined) => {
     if (!item) return;
+    if (isRootHref(item.href)) return;
     if (!item.href && !item.elementId) return;
     const key = `${normalizeUrl(item.href ?? "")}|${cleanText(item.title).slice(0, 60)}|${item.price ?? ""}`;
     if (seen.has(key)) return;
@@ -763,6 +782,8 @@ function candidatesOf(page: AgentPage): AgentItem[] {
   }
   for (const el of elementsOf(page)) {
     if (el.role !== "link" && el.role !== "button" && el.role !== "option") continue;
+    // A cart or purchase button is an action on a card, never a result to open.
+    if (isCartActionName(el.name) || isBuyNowName(el.name) || isFinalActionName(el.name)) continue;
     add(itemFromElement(el, pageHost));
   }
   return out;
@@ -799,12 +820,7 @@ function relevantItems(page: AgentPage, task: AgentTask, history: AgentHistoryEn
     cands = cands.filter(({ item }) => item.price === undefined || item.price <= task.maxPrice!);
   }
   if (task.size) {
-    const s = task.size;
-    const sized = cands.filter(
-      ({ item }) =>
-        hasToken(normalizeLabel(`${item.title} ${item.text}`), s) ||
-        normalizeLabel(`${item.title} ${item.text}`).includes(`size ${s}`),
-    );
+    const sized = cands.filter(({ item }) => sizeLabelMatch(`${item.title} ${item.text}`, task.size!));
     if (sized.length > 0) cands = sized;
   }
 
@@ -814,12 +830,18 @@ function relevantItems(page: AgentPage, task: AgentTask, history: AgentHistoryEn
     return true;
   });
 
+  // When the size is only named as a pack count ("14 pairs"), try other results first.
+  const countLike = (item: AgentItem) => {
+    if (!task.size) return false;
+    const text = `${item.title} ${item.text}`;
+    return sizeCountMention(text, task.size) && !sizeLabelMatch(text, task.size);
+  };
   const sortKey = (x: (typeof cands)[number]) => {
     const item = x.item;
     const price = item.price ?? Number.POSITIVE_INFINITY;
-    if (task.cheapest) return [item.sponsored ? 1 : 0, price, -x.relevance] as const;
-    if (task.fastest) return [-x.relevance, item.sponsored ? 1 : 0, price] as const;
-    return [item.sponsored ? 1 : 0, -x.relevance, price] as const;
+    const sponsored = item.sponsored ? 1 : 0;
+    const counted = countLike(item) ? 1 : 0;
+    return [sponsored, counted, -x.relevance, price];
   };
   cands.sort((a, b) => {
     const ka = sortKey(a);
@@ -927,7 +949,7 @@ function isSearchPage(page: AgentPage, searchUrl: string): boolean {
   } catch {
     // ignore
   }
-  return /^\/search\b/i.test(path) || /[?&](?:q|query|p)=/i.test(page.url);
+  return /^\/search\b/i.test(path) || /[?&](?:q|query|p|k|keywords?)=/i.test(page.url);
 }
 
 function unwrapRedirectUrl(href: string, currentHost: string): string {
@@ -938,12 +960,13 @@ function unwrapRedirectUrl(href: string, currentHost: string): string {
     if (!hostMatches(u.hostname, currentHost)) return u.href;
     for (const key of ["q", "url", "u", "target", "dest"]) {
       const value = u.searchParams.get(key);
-      if (value && /^https?:\/\//i.test(value)) {
-        try {
-          return new URL(value).href;
-        } catch {
-          // keep looking
-        }
+      if (!value) continue;
+      try {
+        if (/^https?:\/\//i.test(value)) return new URL(value).href;
+        // Relative redirect targets (for example /dp/ASIN) keep the current origin.
+        if (/^\/(?!\/)/.test(value)) return new URL(value, u.origin).href;
+      } catch {
+        // keep looking
       }
     }
     return u.href;
@@ -1061,22 +1084,102 @@ function hasSizeControls(page: AgentPage): boolean {
   });
 }
 
-function sizeOptionMatch(text: string, size: string): boolean {
-  const n = normalizeLabel(text);
+// How well an option or label names the size. 0 = no match; lower scores are better.
+// A range covers every size between its ends ("13-15" covers 14); "10-13" does not.
+function sizeOptionScore(text: string, size: string): number {
+  const raw = cleanText(text).toLowerCase();
   const s = normalizeLabel(size);
-  if (!n || !s) return false;
-  if (n === s || n === `us ${s}` || n === `us size ${s}` || n === `size ${s}`) return true;
-  return new RegExp(`(?:^|\\s)(?:us\\s+|size\\s+)?${escapeRe(s)}(?:$|\\s|[/-])`).test(n);
+  const target = Number(s);
+  if (!raw || !s) return 0;
+  const esc = escapeRe(s);
+  const countWord = "(?:pairs?|packs?|pcs|pieces?|pk|count|ct)";
+  // A plain or labelled single size: "14", "US 14", "Size 14", "14 US".
+  if (new RegExp(`^(?:(?:us|uk|eu)\\s+)?(?:size\\s+)?${esc}(?:\\s*(?:us|uk|eu))?$`).test(raw)) return 1;
+  if (
+    new RegExp(`\\b(?:size|sz|shoe\\s+size|sock\\s+size|us|uk|eu)\\s*[:#-]?\\s*${esc}(?!\\s*${countWord}\\b)\\b`).test(
+      raw,
+    )
+  )
+    return 2;
+  if (Number.isFinite(target)) {
+    const re = /(\d{1,2}(?:\.\d)?)\s*(?:[-–/]|to)\s*(\d{1,2}(?:\.\d)?)/g;
+    let best = 0;
+    for (let m = re.exec(raw); m; m = re.exec(raw)) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      if (!Number.isFinite(a) || !Number.isFinite(b) || a > b || target < a || target > b) continue;
+      // Prefer a range that starts at the size, then the range closest to the size.
+      const score = a === target ? 3 : 4 + (b - a) / 100 + Math.abs(target - a) / 1000;
+      if (!best || score < best) best = score;
+    }
+    if (best) return best;
+  }
+  return 0;
 }
 
 // A clickable size option must be a size label by itself, not a product title that happens to end in the size.
 function isSizeOptionLabel(text: string, size: string): boolean {
-  const n = normalizeLabel(text);
+  const raw = cleanText(text).toLowerCase();
+  if (!raw || raw.length > 32 || sizeOptionScore(raw, size) === 0) return false;
+  return /^(?:(?:us|uk|eu|mens|men's|womens|women's|shoe|sock|size|sz)\s+)*\d{1,2}(?:\.\d)?(?:\s*(?:us|uk|eu))?(?:\s*(?:[-–/]|to)\s*\d{1,2}(?:\.\d)?(?:\s*(?:us|uk|eu))?)?$/.test(
+    raw,
+  );
+}
+
+// A number range that covers the size ("13-15" for 14), but not a date or delivery range ("Dec 14-16").
+function sizeRangeMatch(raw: string, size: string): boolean {
+  const target = Number(normalizeLabel(size));
+  if (!Number.isFinite(target)) return false;
+  const text = cleanText(raw).toLowerCase();
+  const re = /(\d{1,2}(?:\.\d)?)\s*(?:[-–/]|to)\s*(\d{1,2}(?:\.\d)?)/g;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a > b || target < a || target > b) continue;
+    const before = text.slice(Math.max(0, m.index - 24), m.index);
+    if (/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s*$/.test(before)) continue;
+    if (/\b(?:deliver(?:y|s|ed)?|arriv(?:es?|ing)|ships?|shipping|returns?|by|between|from)\s*$/.test(before)) continue;
+    return true;
+  }
+  return false;
+}
+
+// A size label such as "Size 14", "US 14" or a size range ("13-15"). Counts like "14 pairs" are not a size.
+function sizeLabelMatch(raw: string, size: string): boolean {
   const s = normalizeLabel(size);
-  if (!n || !s) return false;
-  return new RegExp(
-    `^(?:(?:us|uk|eu)\\s+)?(?:size\\s+)?${escapeRe(s)}(?:\\s*(?:us|uk|eu))?(?:\\s*[-/]\\s*\\d{1,2}(?:\\.\\d)?(?:\\s*[a-z]{1,3})?)?$`,
-  ).test(n);
+  if (!s) return false;
+  const text = cleanText(raw).toLowerCase();
+  if (!text) return false;
+  const esc = escapeRe(s);
+  const notCount =
+    "(?!\\s*(?:pairs?|packs?|pcs|pieces?|count|ct|pk|oz|ml|liters?|gb|tb|mb|inch(?:es)?|in|ft|cm|mm|w|v|hz|mah|bit|cores?|threads?)\\b)";
+  return (
+    new RegExp(`\\b(?:size|sz|shoe\\s+size|us|uk|eu)\\s*[:#-]?\\s*${esc}${notCount}\\b`, "i").test(text) ||
+    new RegExp(`\\b${esc}\\s*(?:us|uk|eu)${notCount}\\b`, "i").test(text) ||
+    sizeRangeMatch(text, s)
+  );
+}
+
+// The size number used as a pack count: "14 pairs", "14-pack".
+function sizeCountMention(raw: string, size: string): boolean {
+  const s = normalizeLabel(size);
+  if (!s) return false;
+  const esc = escapeRe(s);
+  return new RegExp(`\\b${esc}\\s*-?\\s*(?:pairs?|packs?|pcs|pieces?|pk|count|ct)\\b`, "i").test(cleanText(raw));
+}
+
+const DETAIL_PATH_RE =
+  /(?:^|\/)(?:dp|gp\/product|product|products|product-reviews|item|items|listing|listings|offer|offers|view|details?)(?:\/|$)/i;
+
+/** A single product or listing page, not a search/browse results page. */
+function isDetailPath(url: string): boolean {
+  let path = "";
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    // keep empty path
+  }
+  return DETAIL_PATH_RE.test(path);
 }
 
 function findSizeAction(
@@ -1097,7 +1200,10 @@ function findSizeAction(
       if (!options.length) continue;
       const labelLooksSize = /size/.test(normalizeLabel(`${el.name} ${el.context ?? ""}`));
       if (!labelLooksSize) continue;
-      const match = options.find((o) => sizeOptionMatch(o, size));
+      const match = options
+        .map((o) => ({ o, score: sizeOptionScore(o, size) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => a.score - b.score)[0]?.o;
       const key = `select:${pageKey}:${normalizeLabel(el.name)}:${size}`;
       if (match && !attempted(key)) {
         return {
@@ -1135,6 +1241,9 @@ function findSizeAction(
     }
   }
   if (hasSizeControls(page)) return { unavailable: true };
+  // Without size controls, only continue when the page itself names the requested size.
+  const evidence = `${page.title ?? ""} ${(page.text ?? "").slice(0, 6000)}`;
+  if (!sizeLabelMatch(evidence, size)) return { unavailable: true };
   return {};
 }
 
@@ -1247,7 +1356,7 @@ function baseDecisionFromHistory(
   const clickedCart = actions.find(
     (a) => a.action === "click" && a.ok && /^click:.*\b(?:add to (?:cart|bag|basket)|buy now)\b/i.test(a.key ?? ""),
   );
-  if (clickedCart && task.action === "add_to_cart" && !task.wantsCheckout) {
+  if (clickedCart && !task.wantsCheckout && (task.action === "add_to_cart" || task.action === "buy")) {
     if (cartSuccess(page)) {
       return {
         type: "done",
@@ -1256,11 +1365,22 @@ function baseDecisionFromHistory(
       };
     }
     if (last?.type === "action" && last.key === clickedCart.key) {
-      return {
-        type: "done",
-        summary: `I clicked the cart button once. Check the page to confirm the item was added. I did not click it again.`,
-        say: "I clicked the cart button once. Check the page to confirm.",
-      };
+      // Give a slow cart drawer or toast a moment to render before reporting the result.
+      const waitKey = `wait:cart:${shortHash(normalizeUrl(page.url))}`;
+      if (!actions.some((a) => a.key === waitKey)) {
+        return {
+          type: "action",
+          action: { kind: "wait", ms: 1200, key: waitKey, say: "Waiting for the cart confirmation." },
+          say: "Waiting for the cart confirmation.",
+        };
+      }
+      if (task.action === "add_to_cart") {
+        return {
+          type: "done",
+          summary: `I clicked the cart button once. Check the page to confirm the item was added. I did not click it again.`,
+          say: "I clicked the cart button once. Check the page to confirm.",
+        };
+      }
     }
   }
   return undefined;
@@ -1283,6 +1403,14 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     resolved &&
       (hostMatches(pageHost, hostOf(resolved.baseUrl)) || resolved.hosts.some((h) => hostMatches(pageHost, h))),
   );
+  const siteTargetHosts = resolved ? [hostOf(resolved.baseUrl), ...resolved.hosts] : [];
+  // Search-engine results that belong to the named site: step 5 opens one instead of the site home.
+  const siteResults =
+    onSearch && resolved && task.site
+      ? searchResults(page, searchUrlTemplate, task).filter((r) =>
+          siteTargetHosts.some((h) => hostMatches(hostOf(r.url), h)),
+        )
+      : [];
 
   const early = baseDecisionFromHistory(page, task, history);
   if (early) return early;
@@ -1318,14 +1446,14 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
         id: `${prefix}${count + 1}`,
         kind: "choice",
         prompt:
-          "The site shows a security check. Complete it in this Chrome tab, then choose “I cleared it” and I will continue.",
+          "The site shows a security check. Complete it in this Chrome tab. I will continue automatically when the check is gone, or choose “I cleared it” now.",
         options: [
           { id: "cleared", label: "I cleared it" },
           { id: "stop", label: "Stop" },
         ],
         allowText: false,
       },
-      say: "The site shows a security check. Please clear it in this tab, then tell me to continue.",
+      say: "The site shows a security check. Please clear it in this tab. I will continue when it is gone.",
     };
   }
 
@@ -1348,8 +1476,8 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     };
   }
 
-  /* 4. First navigation: named site or Google */
-  if (resolved && !onSite) {
+  /* 4. First navigation: named site or Google. On a search-results page, step 5 picks a site result first when one is there. */
+  if (resolved && !onSite && siteResults.length === 0) {
     const directSearch = resolved.searchUrl && task.query && task.action !== "open";
     const target = directSearch ? resolved.searchUrl! : resolved.baseUrl;
     const navKey = directSearch ? `site-search:${resolved.name}:${task.query}` : `site:${resolved.baseUrl}`;
@@ -1367,18 +1495,16 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
       };
     }
     // Site navigation did not land us there (or already failed): use the search engine as fallback.
-    if (!onSearch) {
-      const q = cleanText(`site:${resolved.domain} ${task.query}`);
-      const url = buildGoogleUrl(searchUrlTemplate, q);
-      const key = `xray:${resolved.domain}:${task.query}`;
-      if (!attempted(key)) {
-        return {
-          type: "action",
-          action: { kind: "navigate", url, key, say: `Searching for ${task.query} on ${resolved.domain}.` },
-          say: `Searching for ${task.query} on ${resolved.domain}.`,
-          note: `The site did not open directly, so I am searching ${resolved.domain} through the search engine.`,
-        };
-      }
+    const q = cleanText(`site:${resolved.domain} ${task.query}`);
+    const url = buildGoogleUrl(searchUrlTemplate, q);
+    const key = `xray:${resolved.domain}:${task.query}`;
+    if (!attempted(key)) {
+      return {
+        type: "action",
+        action: { kind: "navigate", url, key, say: `Searching for ${task.query} on ${resolved.domain}.` },
+        say: `Searching for ${task.query} on ${resolved.domain}.`,
+        note: `The site did not open directly, so I am searching ${resolved.domain} through the search engine.`,
+      };
     }
   }
   if (!resolved && !onSearch) {
@@ -1449,12 +1575,7 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     }
     const siteScoped = Boolean(resolved && task.site);
     let pool = results;
-    if (siteScoped) {
-      const targetHosts = [hostOf(resolved!.baseUrl), ...resolved!.hosts];
-      const scoped = results.filter((r) => targetHosts.some((h) => hostMatches(hostOf(r.url), h)));
-      if (scoped.length > 0) pool = scoped;
-      else pool = [];
-    }
+    if (siteScoped) pool = siteResults;
 
     const takeTop = (): SearchResult | undefined => {
       const visited = new Set(history.map((h) => (h.urlAfter ? normalizeUrl(h.urlAfter) : "")).filter(Boolean));
@@ -1574,7 +1695,10 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     tokens.length === 0 || tokenScore(tokens, `${page.title ?? ""} ${(page.text ?? "").slice(0, 4000)}`) >= 0.5;
   const onOrderContext = /\b(?:checkout|payment|order|cart|bag|basket)\b/i.test(`${page.url} ${page.title ?? ""}`);
   // A results page can also show Add to Cart buttons in its cards. Treat it as a listing
-  // (compare the candidates first) when the URL is a search/browse route with several priced results.
+  // (compare the candidates first) when the URL is a search/browse route with priced results.
+  // Product pages keep query parameters such as "keywords=" in their URL, so detail paths
+  // (including product-reviews) are never treated as listings.
+  const detailPage = isDetailPath(page.url);
   let listingPath = "";
   try {
     listingPath = new URL(page.url).pathname;
@@ -1586,7 +1710,7 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
   const listingRoute =
     /(?:^|\/)(?:s|search|results|browse|category|catalog|collections?|shop|store)(?:\/|$)/i.test(listingPath) ||
     /[?&](?:k|q|query|search|keywords?)=/i.test(page.url);
-  const looksLikeListing = listingRoute && pricedCandidates.length >= 1 && distinctItemLinks.size >= 1;
+  const looksLikeListing = !detailPage && listingRoute && pricedCandidates.length >= 1 && distinctItemLinks.size >= 1;
 
   if (
     !looksLikeListing &&
@@ -1599,10 +1723,32 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     if (size.unavailable) {
       const backKey = `back:${normalizeUrl(page.url)}`;
       if (!attempted(backKey)) {
+        const say = `Size ${task.size} is not shown here. Going back to try another result.`;
+        // Prefer opening the page that led here: browser back can skip it on single-page sites.
+        const current = normalizeUrl(page.url);
+        const from = [...actions]
+          .reverse()
+          .find(
+            (a) =>
+              a.action === "navigate" &&
+              a.ok &&
+              a.url &&
+              a.urlAfter &&
+              normalizeUrl(a.urlAfter) === current &&
+              /^https?:\/\//i.test(a.url) &&
+              normalizeUrl(a.url) !== current,
+          );
+        if (from?.url) {
+          return {
+            type: "action",
+            action: { kind: "navigate", url: from.url, key: backKey, say },
+            say,
+          };
+        }
         return {
           type: "action",
-          action: { kind: "back", key: backKey, say: `Size ${task.size} is not shown here. Going back.` },
-          say: `Size ${task.size} is not available here. Going back to try another result.`,
+          action: { kind: "back", key: backKey, say },
+          say,
         };
       }
       return {
@@ -1837,8 +1983,8 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     }
   }
 
-  /* 11. Result list (search results / marketplace listings) */
-  const items = relevantItems(page, task, history);
+  /* 11. Result list (search results / marketplace listings); never a detail page's related items */
+  const items = detailPage ? [] : relevantItems(page, task, history);
   if (items.length > 0) {
     const top = items[0]!;
     const price = top.price !== undefined ? formatPrice(top.price, top.currency) : "";
@@ -1871,13 +2017,16 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     }
   }
 
-  /* 12. Site search form */
+  /* 12. Site search form (not on a detail page: a find task reports the page in step 14 instead) */
   const searchField = findSearchField(page);
-  if (searchField && task.query && task.action !== "open") {
+  if (!detailPage && searchField && task.query && task.action !== "open") {
     const q = task.query;
-    const fillKey = `fill-search:${pageHost}:${q}`;
-    const searchAttempted = actions.some((a) => a.action === "fill" && a.ok && a.key?.startsWith("fill-search:"));
-    if (!attempted(fillKey) && !searchAttempted) {
+    const here = shortHash(normalizeUrl(page.url));
+    const fillKey = `fill-search:${pageHost}:${here}:${q}`;
+    const filledHere = actions.some(
+      (a) => a.action === "fill" && a.ok && a.text === q && normalizeUrl(a.url ?? "") === normalizeUrl(page.url),
+    );
+    if (!filledHere && !attempted(fillKey)) {
       return {
         type: "action",
         action: {
@@ -1892,38 +2041,39 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
         say: `Searching for ${q}.`,
       };
     }
-    if (searchAttempted && searchField.filled && !actions.some((a) => a.key === `click-search:${pageHost}:${q}`)) {
-      const button = findSearchButton(page, searchField);
-      if (button) {
-        const key = `click-search:${pageHost}:${q}`;
+    if (filledHere) {
+      const clickKey = `click-search:${pageHost}:${here}:${q}`;
+      if (searchField.filled && !attempted(clickKey)) {
+        const button = findSearchButton(page, searchField);
+        if (button) {
+          return {
+            type: "action",
+            action: {
+              kind: "click",
+              elementId: button.id,
+              expectedName: button.name,
+              rect: button.rect,
+              key: clickKey,
+              say: `Choosing ${button.name}.`,
+            },
+            say: `Choosing ${button.name}.`,
+          };
+        }
+      }
+      // Script-driven search boxes can take a moment to show results; wait once before other fallbacks.
+      const waitKey = `wait:search:${here}:${q}`;
+      if (actions.some((a) => a.key === fillKey) && !attempted(waitKey)) {
         return {
           type: "action",
-          action: {
-            kind: "click",
-            elementId: button.id,
-            expectedName: button.name,
-            rect: button.rect,
-            key,
-            say: `Choosing ${button.name}.`,
-          },
-          say: `Choosing ${button.name}.`,
+          action: { kind: "wait", ms: 1500, key: waitKey, say: "Waiting for search results." },
+          say: "Waiting for search results.",
         };
       }
     }
   }
 
   /* 13. X-ray fallback through the search engine for a named site */
-  let detailPath = "";
-  try {
-    detailPath = new URL(page.url).pathname;
-  } catch {
-    // keep empty
-  }
-  const onDetailPage =
-    /(?:^|\/)(?:dp|gp\/product|product|products|item|items|listing|listings|offer|offers|view)(?:\/|$)/i.test(
-      detailPath,
-    );
-  if (resolved && task.query && !onDetailPage && !actions.some((a) => a.key?.startsWith("xray:"))) {
+  if (resolved && task.query && !detailPage && !actions.some((a) => a.key?.startsWith("xray:"))) {
     const q = cleanText(`site:${resolved.domain} ${task.query}`);
     const url = buildGoogleUrl(searchUrlTemplate, q);
     const key = `xray:${resolved.domain}:${task.query}`;
@@ -1951,8 +2101,10 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     (relevant || chosenResultOpened) &&
     (task.action === "find" || task.action === "search" || task.action === "open")
   ) {
+    // A tab title can start with a notification count such as "(7)"; it is not part of the page name.
+    const shownTitle = cleanText(page.title ?? "").replace(/^\(\d+\+?\)\s*/, "");
     const bits = [
-      page.title ? `Opened “${page.title}”` : "Opened the page",
+      shownTitle ? `Opened “${shownTitle}”` : "Opened the page",
       bestPrice.price !== undefined ? formatPrice(bestPrice.price, bestPrice.currency) : "",
       distance !== undefined ? `${distance} miles` : "",
     ].filter(Boolean);
@@ -1965,7 +2117,7 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     return {
       type: "done",
       summary: `${bits.join(" · ")}.${note}`,
-      say: `I opened ${page.title || "the page"}${bestPrice.price !== undefined ? ` for ${formatPrice(bestPrice.price, bestPrice.currency)}` : ""}.`,
+      say: `I opened ${shownTitle || "the page"}${bestPrice.price !== undefined ? ` for ${formatPrice(bestPrice.price, bestPrice.currency)}` : ""}.`,
     };
   }
 

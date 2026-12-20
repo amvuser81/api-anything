@@ -51,6 +51,8 @@
   let listening = false;
   let manualStop = false;
   let restartTimer = null;
+  let checkPollTimer = null;
+  let checkPollBusy = false;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const clean = (value) => String(value == null ? "" : value).replace(/\s+/g, " ").trim();
@@ -285,9 +287,57 @@
           : "Answer with the buttons or say your choice. Say “stop” to stop.";
   }
 
-  function askQuestion(question, url) {
+  function stopCheckPolling() {
+    if (checkPollTimer) {
+      clearInterval(checkPollTimer);
+      checkPollTimer = null;
+    }
+    checkPollBusy = false;
+  }
+
+  // A security check stays a manual step: the user clears it in Chrome. While waiting, this only
+  // reads the page; as soon as the check is gone the run continues without clicking the challenge.
+  function startCheckPolling(w, tabId) {
+    stopCheckPolling();
+    if (typeof tabId !== "number") return;
+    checkPollTimer = setInterval(async () => {
+      if (waiting !== w || checkPollBusy || !running) return;
+      checkPollBusy = true;
+      try {
+        let tab;
+        try {
+          tab = await chrome.tabs.get(tabId);
+        } catch (_) {
+          return;
+        }
+        if (typeof tab.windowId === "number") {
+          const activeInWindow = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+          if (!activeInWindow.length || activeInWindow[0].id !== tabId) return;
+        }
+        if (!/^https?:\/\//i.test(tab.url || "")) return;
+        const page = await observeTab(tab);
+        if (waiting !== w || !running) return;
+        const data = await api("/api/agent/plan", { task: taskText, page, history, probe: true });
+        if (waiting !== w || !running) return;
+        const next = data && data.decision;
+        const stillCheck =
+          next &&
+          next.type === "question" &&
+          typeof next.question.id === "string" &&
+          next.question.id.startsWith("check:");
+        if (!stillCheck) answerQuestion("cleared", undefined, "I cleared it", true);
+      } catch (_) {
+        // Keep waiting; the user can still answer with the buttons.
+      } finally {
+        checkPollBusy = false;
+      }
+    }, 1600);
+  }
+
+  function askQuestion(question, url, tabId) {
     return new Promise((resolve) => {
-      waiting = { question, resolve, url };
+      const w = { question, resolve, url };
+      waiting = w;
       showQuestion(question);
       const waitingText =
         question.kind === "login"
@@ -298,17 +348,21 @@
               ? "Waiting for purchase confirmation."
               : question.kind === "confirm"
                 ? "Waiting for your confirmation."
-                : "Waiting for your answer.";
+                : typeof question.id === "string" && question.id.startsWith("check:")
+                  ? "Waiting for you to clear the security check."
+                  : "Waiting for your answer.";
       setStatus(question.kind === "login" ? "needs_login" : "waiting", waitingText);
+      if (typeof question.id === "string" && question.id.startsWith("check:")) startCheckPolling(w, tabId);
     });
   }
 
-  function answerQuestion(optionId, text, label) {
+  function answerQuestion(optionId, text, label, auto) {
     const w = waiting;
     if (!w) return;
+    stopCheckPolling();
     waiting = null;
     hideQuestion();
-    log("answer", "You: " + (label || text || optionId || ""));
+    log(auto ? "status" : "answer", auto ? "The security check is gone. Continuing." : "You: " + (label || text || optionId || ""));
     if (optionId === "stop") {
       history.push({ type: "answer", questionId: w.question.id, optionId: "stop", label: label || "Stop", url: w.url });
       running = false;
@@ -691,8 +745,19 @@
     return res.page;
   }
 
-  async function settle(tabId) {
+  function pageShape(raw) {
+    try {
+      const u = new URL(raw);
+      return u.host.replace(/^www\./i, "").toLowerCase() + (u.pathname.replace(/\/+$/, "") || "/");
+    } catch (_) {
+      return "";
+    }
+  }
+
+  async function settle(tabId, expectUrl, fromUrl) {
     await sleep(500);
+    const want = expectUrl ? pageShape(expectUrl) : "";
+    const start = fromUrl ? pageShape(fromUrl) : "";
     const end = Date.now() + 12_000;
     while (Date.now() < end) {
       let tab;
@@ -701,7 +766,12 @@
       } catch (_) {
         break;
       }
-      if (tab.status === "complete") {
+      // After a navigation, the old page can still report "complete" for a moment.
+      const shape = pageShape(tab.url);
+      const arrived = !want || shape === want;
+      // A redirect (canonical URL, sign-in, bot check) ends on another address: accept a changed one too.
+      const moved = Boolean(start) && Boolean(shape) && shape !== start;
+      if (tab.status === "complete" && (arrived || moved)) {
         await sleep(260);
         break;
       }
@@ -801,6 +871,7 @@
 
   function finish(kind, text, tabId) {
     running = false;
+    stopCheckPolling();
     waiting = null;
     hideQuestion();
     setStatus(kind, text);
@@ -817,6 +888,7 @@
     const active = running || Boolean(waiting);
     running = false;
     runSeq += 1;
+    stopCheckPolling();
     const w = waiting;
     waiting = null;
     hideQuestion();
@@ -859,6 +931,7 @@
     const myRun = ++runSeq;
     setStatus("running", "Connecting…");
     log("user", value);
+    voiceStatus.textContent = "";
     voiceSay(fromVoice ? "Starting." : "Starting: " + value.slice(0, 140));
     try {
       if (!token) {
@@ -959,7 +1032,7 @@
         log("question", decision.question.prompt);
         await hud(tab.id, "Waiting for you", decision.say || decision.question.prompt.slice(0, 140), "wait");
         voiceSay(decision.say || decision.question.prompt);
-        await askQuestion(decision.question, page.url);
+        await askQuestion(decision.question, page.url, tab.id);
         if (!running || myRun !== runSeq) return;
         continue;
       }
@@ -1048,7 +1121,8 @@
         continue;
       }
 
-      if (action.kind !== "wait" && action.kind !== "scroll") await settle(tab.id);
+      if (action.kind !== "wait" && action.kind !== "scroll")
+        await settle(tab.id, action.kind === "navigate" ? action.url : undefined, page.url);
       let afterTab = null;
       try {
         afterTab = await chrome.tabs.get(pinnedTabId);

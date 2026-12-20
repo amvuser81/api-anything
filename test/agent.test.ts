@@ -362,7 +362,7 @@ describe("agent planner: Amazon size 14 socks", () => {
     const clickKey = click.action.key!;
     assert.match(clickKey, /^click:.*:add to cart:cart$/);
 
-    // If the page does not show a confirmation after the click, stop: never click twice.
+    // After the click, wait once for a slow cart confirmation, then stop: never click twice.
     const afterClick = [
       ...confirmHistory,
       {
@@ -377,7 +377,23 @@ describe("agent planner: Amazon size 14 socks", () => {
         verdict: "match",
       } satisfies AgentHistoryEntry,
     ];
-    const stop = planAgentStep({ task, page: product, history: afterClick, resolved: AMAZON });
+    const wait = planAgentStep({ task, page: product, history: afterClick, resolved: AMAZON });
+    assert.equal(wait.type, "action");
+    if (wait.type !== "action") return;
+    assert.equal(wait.action.kind, "wait");
+    const afterWait: AgentHistoryEntry[] = [
+      ...afterClick,
+      {
+        type: "action",
+        action: "wait",
+        key: wait.action.key,
+        ok: true,
+        url: product.url,
+        urlAfter: product.url,
+        detail: "Wait 1200 ms",
+      },
+    ];
+    const stop = planAgentStep({ task, page: product, history: afterWait, resolved: AMAZON });
     assert.equal(stop.type, "done");
     if (stop.type === "done") assert.match(stop.summary, /clicked the cart button once/);
 
@@ -389,6 +405,297 @@ describe("agent planner: Amazon size 14 socks", () => {
       assert.match(done.summary, /Added to cart/);
       assert.match(done.summary, /Nothing was purchased/);
     }
+  });
+
+  test("an Amazon product URL with keywords is a detail page, not a listing", () => {
+    const product = page({
+      url: "https://www.amazon.com/Welldaye-Pairs-Ankle-Athletic-wa014/dp/B09P8DM9RH/ref=sr_1_11?dib=abc&dib_tag=se&keywords=size+14+socks&qid=1797754335&sr=8-11",
+      title: "14 Pairs Low Cut Ankle Socks - Amazon.com",
+      text: "14 Pairs Low Cut Ankle Socks $9.99 Size: 5-10 In Stock Add to Cart",
+      items: [
+        item({
+          title: "14 Pairs Low Cut Ankle Socks",
+          href: "https://www.amazon.com/product-reviews/B09P8DM9RH/ref=sspa_dk_detail_sbt",
+          price: 9.99,
+          elementId: "r1",
+        }),
+      ],
+      elements: [
+        el({ id: "s1", name: "Size", role: "combobox", tag: "select", options: ["5-10", "10-13"] }),
+        el({ id: "b1", name: "Add to Cart" }),
+        el({
+          id: "r1",
+          name: "14 Pairs Low Cut Ankle Socks",
+          role: "link",
+          tag: "a",
+          href: "https://www.amazon.com/product-reviews/B09P8DM9RH/ref=sspa_dk_detail_sbt",
+          context: "14 Pairs Low Cut Ankle Socks $9.99 Add to Cart",
+        }),
+      ],
+    });
+    const history = [
+      nav("https://www.amazon.com/s?k=size+14+socks", "site-search:amazon:size 14 socks"),
+      nav(product.url, `nav:${product.url}`),
+    ];
+    const decision = planAgentStep({ task, page: product, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    // Size 14 is not offered on this product page: go back instead of opening a reviews link.
+    assert.equal(decision.action.kind, "back");
+  });
+
+  test("an item without the size goes back to the results page by URL", () => {
+    const listingUrl = "https://www.amazon.com/s?k=size+14+socks&page=1";
+    const productUrl =
+      "https://www.amazon.com/Welldaye-Pairs-Ankle-Athletic-wa014/dp/B09P8DM9RH/ref=sr_1_10?dib=abc&keywords=size+14+socks&qid=1&sr=8-10";
+    const product = page({
+      url: productUrl,
+      title: "14 Pairs Low Cut Ankle Socks - Amazon.com",
+      text: "14 Pairs Low Cut Ankle Socks $7.19 Size: 10-13 In Stock Add to Cart",
+      elements: [
+        el({ id: "s1", name: "Size", role: "combobox", tag: "select", options: ["10-12", "10-13"] }),
+        el({ id: "b1", name: "Add to Cart" }),
+      ],
+    });
+    const history: AgentHistoryEntry[] = [
+      {
+        type: "action",
+        action: "navigate",
+        key: "site-search:amazon:size 14 socks",
+        ok: true,
+        url: "https://www.facebook.com/marketplace/item/1/",
+        urlAfter: listingUrl,
+        detail: `Open ${listingUrl}`,
+      },
+      {
+        type: "action",
+        action: "navigate",
+        key: `nav:${productUrl}`,
+        ok: true,
+        url: listingUrl,
+        urlAfter: productUrl,
+        detail: `Open ${productUrl}`,
+      },
+    ];
+    const decision = planAgentStep({ task, page: product, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, listingUrl);
+    assert.match(decision.action.key ?? "", /^back:/);
+  });
+
+  test("a pack count in the title is tried after other results", () => {
+    const results = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com : size 14 socks",
+      items: [
+        item({
+          title: "14 Pairs Low Cut Ankle Socks",
+          href: "https://www.amazon.com/dp/B0PACKS",
+          price: 7.19,
+          elementId: "e1",
+        }),
+        item({
+          title: "Ankle Socks, Size Large",
+          href: "https://www.amazon.com/dp/B0ANKLE",
+          price: 9.99,
+          elementId: "e2",
+        }),
+      ],
+    });
+    const history = [nav(results.url, "site-search:amazon:size 14 socks")];
+    const decision = planAgentStep({ task, page: results, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.amazon.com/dp/B0ANKLE");
+  });
+
+  test("a delivery date range is not size 14", () => {
+    const listingUrl = "https://www.amazon.com/s?k=size+14+socks";
+    const productUrl = "https://www.amazon.com/Ankle-Socks/dp/B0DATE";
+    const product = page({
+      url: productUrl,
+      title: "Ankle Socks - Amazon.com",
+      text: "Ankle Socks $7.99 FREE delivery Dec 14-16 In Stock Add to Cart",
+      elements: [el({ id: "b1", name: "Add to Cart" })],
+    });
+    const history: AgentHistoryEntry[] = [
+      {
+        type: "action",
+        action: "navigate",
+        key: "site-search:amazon:size 14 socks",
+        ok: true,
+        url: "https://www.google.com/",
+        urlAfter: listingUrl,
+      },
+      { type: "action", action: "navigate", key: `nav:${productUrl}`, ok: true, url: listingUrl, urlAfter: productUrl },
+    ];
+    const decision = planAgentStep({ task, page: product, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    // No size 14 on this page: it must not ask to add it to the cart, it goes back.
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, listingUrl);
+  });
+
+  test("a delivery date range in a card does not make it a size match", () => {
+    const results = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com : size 14 socks",
+      items: [
+        item({
+          title: "Ankle Socks 2 Pack",
+          text: "Ankle Socks 2 Pack FREE delivery Dec 14-16 $5.99",
+          href: "https://www.amazon.com/dp/B0DATE",
+          price: 5.99,
+          elementId: "e1",
+        }),
+        item({
+          title: "Crew Socks, Size 14",
+          href: "https://www.amazon.com/dp/B0TRUE",
+          price: 9.5,
+          elementId: "e2",
+        }),
+      ],
+    });
+    const history = [nav(results.url, "site-search:amazon:size 14 socks")];
+    const decision = planAgentStep({ task, page: results, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.amazon.com/dp/B0TRUE");
+  });
+
+  test("a sock size range that covers the size is chosen", () => {
+    const history: AgentHistoryEntry[] = [nav("https://www.amazon.com/dp/B0RANGE", "nav:B0RANGE")];
+    const selectPage = page({
+      url: "https://www.amazon.com/dp/B0RANGE",
+      title: "Crew Socks - Amazon.com",
+      text: "Crew Socks $9.99 Size: 10-13 / 13-15 In Stock Add to Cart",
+      elements: [
+        el({ id: "s1", name: "Size", role: "combobox", tag: "select", options: ["Select Size", "10-13", "13-15"] }),
+        el({ id: "b1", name: "Add to Cart" }),
+      ],
+    });
+    const selected = planAgentStep({ task, page: selectPage, history, resolved: AMAZON });
+    assert.equal(selected.type, "action");
+    if (selected.type !== "action") return;
+    assert.equal(selected.action.kind, "select");
+    if (selected.action.kind !== "select") return;
+    assert.equal(selected.action.value, "13-15");
+
+    const buttonsPage = page({
+      url: "https://www.amazon.com/dp/B0RANGE",
+      title: "Crew Socks - Amazon.com",
+      text: "Crew Socks $9.99 Size: 10-13 / 13-15 In Stock Add to Cart",
+      elements: [
+        el({ id: "o1", name: "10-13", role: "button", tag: "button" }),
+        el({ id: "o2", name: "13-15", role: "button", tag: "button" }),
+        el({ id: "b1", name: "Add to Cart" }),
+      ],
+    });
+    const clicked = planAgentStep({ task, page: buttonsPage, history, resolved: AMAZON });
+    assert.equal(clicked.type, "action");
+    if (clicked.type !== "action") return;
+    assert.equal(clicked.action.kind, "click");
+    if (clicked.action.kind !== "click") return;
+    assert.equal(clicked.action.expectedName, "13-15");
+  });
+
+  test("14 pairs is a count, not size 14", () => {
+    const results = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com: size 14 socks",
+      items: [
+        item({
+          title: "14 Pairs Low Cut Ankle Socks",
+          href: "https://www.amazon.com/dp/B0A",
+          price: 8.99,
+          elementId: "e1",
+        }),
+        item({
+          title: "Cotton Crew Socks Size 14",
+          href: "https://www.amazon.com/dp/B2",
+          price: 12.99,
+          elementId: "e2",
+        }),
+        item({
+          title: "Merino Wool Socks Size 14-16",
+          href: "https://www.amazon.com/dp/B3",
+          price: 14.99,
+          elementId: "e3",
+        }),
+      ],
+    });
+    const history = [nav("https://www.amazon.com/s?k=size+14+socks", "site-search:amazon:size 14 socks")];
+    const decision = planAgentStep({ task, page: results, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.amazon.com/dp/B2");
+  });
+
+  test("tracking parameters and ref paths do not hide a product that was already opened", () => {
+    const results = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com: size 14 socks",
+      items: [
+        item({
+          title: "Merino Wool Socks Size 14",
+          href: "https://www.amazon.com/dp/B1/ref=sr_1_11?dib=new&qid=22&keywords=size+14+socks&sr=8-1",
+          price: 11,
+          elementId: "e1",
+        }),
+        item({
+          title: "Cotton Crew Socks Size 14",
+          href: "https://www.amazon.com/dp/B2",
+          price: 12.99,
+          elementId: "e2",
+        }),
+      ],
+    });
+    const history: AgentHistoryEntry[] = [
+      nav(results.url, "site-search:amazon:size 14 socks"),
+      nav(
+        "https://www.amazon.com/dp/B1/ref=sr_1_4?dib=old&qid=11&keywords=size+14+socks",
+        "nav:https://www.amazon.com/dp/B1/ref=sr_1_4?dib=old&qid=11",
+      ),
+    ];
+    const decision = planAgentStep({ task, page: results, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.amazon.com/dp/B2");
+  });
+
+  test("a relative redirect link is unwrapped to the product URL", () => {
+    const results = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com: size 14 socks",
+      items: [
+        item({
+          title: "Cotton Crew Socks Size 14",
+          href: "https://www.amazon.com/sspa/click?ie=UTF8&url=%2FCotton-Crew-Socks%2Fdp%2FB2%3Fpsc%3D1%26ref_%3Dsspa",
+          price: 12.99,
+          elementId: "e1",
+        }),
+      ],
+    });
+    const history = [nav("https://www.amazon.com/s?k=size+14+socks", "site-search:amazon:size 14 socks")];
+    const decision = planAgentStep({ task, page: results, history, resolved: AMAZON });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.ok(decision.action.url.startsWith("https://www.amazon.com/Cotton-Crew-Socks/dp/B2?psc=1"));
   });
 
   test("an OCR mismatch blocks the cart button instead of clicking it", () => {
@@ -893,6 +1200,228 @@ describe("agent planner: Facebook 3060 PC within 100 miles", () => {
     assert.match(decision.summary, /RTX 3060 Gaming PC/);
     assert.match(decision.summary, /\$520/);
     assert.match(decision.summary, /80 miles/);
+  });
+
+  test("an opened listing does not type in the site search box before it reports the match", () => {
+    const listing = page({
+      url: "https://www.facebook.com/marketplace/item/1572160601591959/?ref=search&tracking=browse_serp%3Aa749",
+      title: "(7) Marketplace - RTX 3060 Gaming PC | i5 | 16GB RAM | 4TB | Facebook",
+      text: "Marketplace RTX 3060 Gaming PC | i5 | 16GB RAM | 4TB $525 Xenia, OH · 12 miles away",
+      elements: [
+        el({ id: "s1", name: "Search Marketplace", role: "searchbox", tag: "input", type: "search", filled: true }),
+        el({ id: "s2", name: "Search", role: "button", tag: "button" }),
+      ],
+    });
+    const history = [
+      nav("https://www.facebook.com/", "site:https://www.facebook.com"),
+      nav("https://www.facebook.com/marketplace/category/search/?query=pc-rtx-3060", "nav:category"),
+      nav(listing.url, `nav:${listing.url}`),
+    ];
+    const decision = planAgentStep({ task, page: listing, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "done");
+    if (decision.type !== "done") return;
+    assert.match(decision.summary, /^Opened “Marketplace - RTX 3060 Gaming PC/);
+    assert.match(decision.summary, /\$525/);
+    assert.match(decision.summary, /12 miles/);
+    assert.doesNotMatch(decision.summary, /\(7\)/);
+  });
+
+  test("a Marketplace search page opens the cheapest matching item instead of reporting the page", () => {
+    const market = page({
+      url: "https://www.facebook.com/marketplace/category/search/?query=pc-rtx-3060",
+      title: "Facebook",
+      text: "Dayton · 12 mi Marketplace listings RTX 3060 Gaming PC $525 Xenia, OH",
+      items: [
+        item({
+          title: "RTX 3060ti Gaming PC",
+          href: "https://www.facebook.com/marketplace/item/11/?ref=search",
+          price: 750,
+          elementId: "e1",
+        }),
+        item({
+          title: "RTX 3060 Gaming PC | i5 | 16GB RAM",
+          href: "https://www.facebook.com/marketplace/item/12/?ref=search",
+          price: 525,
+          elementId: "e2",
+        }),
+        item({
+          title: "Gaming pc",
+          href: "https://www.facebook.com/marketplace/item/13/?ref=search",
+          price: 500,
+          elementId: "e3",
+        }),
+        item({
+          title: "Gaming PC RTX 3070",
+          href: "https://www.facebook.com/marketplace/item/14/?ref=search",
+          price: 600,
+          elementId: "e4",
+        }),
+      ],
+    });
+    const history = [nav(market.url, `nav:${market.url}`)];
+    const decision = planAgentStep({ task, page: market, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    // "Gaming pc" does not mention 3060, so the cheapest full match wins over cheaper partial matches.
+    assert.equal(decision.action.url, "https://www.facebook.com/marketplace/item/12/?ref=search");
+  });
+
+  test("a named-site task started on a Google results tab still opens the site when no site result is on it", () => {
+    const google = page({
+      url: "https://www.google.com/search?q=weather",
+      title: "weather - Google Search",
+      elements: [
+        el({
+          id: "g1",
+          name: "Weather forecast - Weather.com",
+          role: "link",
+          tag: "a",
+          href: "https://weather.com/",
+          context: "Local weather forecast",
+        }),
+      ],
+    });
+    const decision = planAgentStep({ task, page: google, history: [], resolved: FACEBOOK });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.facebook.com");
+  });
+
+  test("after a site search through Google, opens the top site result and not the site home", () => {
+    const google = page({
+      url: "https://www.google.com/search?q=site%3Afacebook.com+3060+PC",
+      title: "site:facebook.com 3060 PC - Google Search",
+      elements: [
+        el({
+          id: "g1",
+          name: "Facebook",
+          role: "link",
+          tag: "a",
+          href: "https://www.facebook.com/",
+          context: "https://www.facebook.com",
+        }),
+        el({
+          id: "g2",
+          name: "New and used Pc-rtx-3060 for sale - Marketplace",
+          role: "link",
+          tag: "a",
+          href: "https://www.facebook.com/marketplace/category/search/?query=pc-rtx-3060",
+          context:
+            "New and used Pc-rtx-3060 for sale - Marketplace Facebook Custom Gaming PC – ASUS TUF RTX 3060 12GB New Price drop $450",
+        }),
+        el({
+          id: "g3",
+          name: 'Search results for "8gb-gpu-3060" - Marketplace',
+          role: "link",
+          tag: "a",
+          href: "https://www.facebook.com/marketplace/category/search/?query=8gb-gpu-3060",
+          context: 'Search results for "8gb-gpu-3060" - Marketplace Facebook Starter 3060 PC $750',
+        }),
+      ],
+    });
+    const home = "https://www.facebook.com/";
+    const history: AgentHistoryEntry[] = [
+      {
+        type: "action",
+        action: "fill",
+        key: "fill-search:www.facebook.com:home:3060 PC",
+        ok: true,
+        url: home,
+        urlAfter: home,
+      },
+      {
+        type: "action",
+        action: "wait",
+        key: "wait:after-fill:www.facebook.com:home",
+        ok: true,
+        url: home,
+        urlAfter: home,
+      },
+      nav(google.url, "xray:facebook.com:3060 pc"),
+    ];
+    const decision = planAgentStep({ task, page: google, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.facebook.com/marketplace/category/search/?query=pc-rtx-3060");
+  });
+
+  test("a site root link and a card's Add to Cart button are not treated as results", () => {
+    const market = page({
+      url: "https://www.facebook.com/marketplace/category/search/?query=pc-rtx-3060",
+      title: "Facebook",
+      items: [
+        item({
+          title: "Facebook 3060 PC",
+          text: "3060 PC $100",
+          href: "https://www.facebook.com/",
+          price: 100,
+          elementId: "logo",
+        }),
+        item({
+          title: "RTX 3060 Gaming PC",
+          href: "https://www.facebook.com/marketplace/item/12/",
+          price: 525,
+          elementId: "e2",
+        }),
+      ],
+      elements: [
+        el({
+          id: "logo",
+          name: "Facebook",
+          role: "link",
+          tag: "a",
+          href: "https://www.facebook.com/",
+          context: "Facebook 3060 PC $100",
+        }),
+        el({ id: "cart", name: "Add to Cart", role: "button", context: "RTX 3060 Gaming PC $500" }),
+        el({
+          id: "e2",
+          name: "RTX 3060 Gaming PC",
+          role: "link",
+          tag: "a",
+          href: "https://www.facebook.com/marketplace/item/12/",
+          context: "RTX 3060 Gaming PC $525",
+        }),
+      ],
+    });
+    const history = [nav(market.url, `nav:${market.url}`)];
+    const decision = planAgentStep({ task, page: market, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.facebook.com/marketplace/item/12/");
+  });
+
+  test("an opened Marketplace item reports the item and does not jump to related listings", () => {
+    const listing = page({
+      url: "https://www.facebook.com/marketplace/item/12/?ref=search",
+      title: "RTX 3060 Gaming PC | i5 | 16GB RAM | 4TB - Marketplace",
+      text: "RTX 3060 Gaming PC | i5 | 16GB RAM | 4TB $525 Xenia, OH · 24 miles away",
+      items: [
+        item({
+          title: "RTX 3060 Gaming PC cheap",
+          href: "https://www.facebook.com/marketplace/item/99/",
+          price: 400,
+          elementId: "e9",
+        }),
+      ],
+    });
+    const history = [
+      nav("https://www.facebook.com/marketplace/category/search/?query=pc-rtx-3060", "nav:search"),
+      nav(listing.url, `nav:${listing.url}`),
+    ];
+    const decision = planAgentStep({ task, page: listing, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "done");
+    if (decision.type !== "done") return;
+    assert.match(decision.summary, /\$525/);
+    assert.match(decision.summary, /24 miles/);
   });
 
   test("a page without a distance gets a clear warning", () => {

@@ -133,9 +133,12 @@
     let node = el;
     for (let depth = 0; depth < 4 && node && node.parentElement && node !== document.body; depth += 1) {
       node = node.parentElement;
+      if (node === document.body) break;
+      // Stop at a section that holds many links: that is a page region, not this control's card.
+      if (node.querySelectorAll("a[href], button").length > 8) break;
       const text = clean(node.innerText || node.textContent || "");
-      if (text.length >= 20) return text.slice(0, 320);
       if (text.length > 900) break;
+      if (text.length >= 20) return text.slice(0, 320);
     }
     return "";
   }
@@ -241,6 +244,8 @@
       if (el.closest("nav, header, footer, [data-aa-operator]")) continue;
       let box = el;
       for (let depth = 0; depth < 6 && box && box !== document.body; depth += 1) {
+        // Do not climb into a whole results grid: an item card holds only a few links.
+        if (box.querySelectorAll("a[href]").length > 8) break;
         const text = clean(box.innerText || box.textContent || "");
         if (text.length > 1000) break;
         if (text.length >= 10 && PRICE_RE.test(text)) {
