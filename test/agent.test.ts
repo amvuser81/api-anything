@@ -1,0 +1,1241 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  type AgentElement,
+  type AgentHistoryEntry,
+  type AgentItem,
+  type AgentPage,
+  type AgentRect,
+  decideVerification,
+  isLoginPage,
+  isPaymentPage,
+  isSecurityCheck,
+  labelMatchScore,
+  parseAgentTask,
+  planAgentStep,
+  type ResolvedSite,
+} from "../src/agent.js";
+import { createNoOcrEngine, type OcrEngine, ocrStatus, verifyClickWithOcr } from "../src/agent-ocr.js";
+import { AgentEngine, EXTENSION_ID, EXTENSION_ORIGIN, serveAgent } from "../src/agent-serve.js";
+import type { PilotCatalog, PilotOperationInfo, PilotSiteCandidate } from "../src/pilot.js";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const HOME = mkdtempSync(join(tmpdir(), "aa-agent-test-"));
+const SAVED_HOME = process.env.API_ANYTHING_HOME;
+process.env.API_ANYTHING_HOME = HOME;
+after(() => {
+  if (SAVED_HOME === undefined) delete process.env.API_ANYTHING_HOME;
+  else process.env.API_ANYTHING_HOME = SAVED_HOME;
+  rmSync(HOME, { recursive: true, force: true });
+});
+
+const PNG_1X1 =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const RECT: AgentRect = { x: 100, y: 200, width: 140, height: 40 };
+const AMAZON: ResolvedSite = {
+  name: "amazon",
+  title: "Amazon",
+  baseUrl: "https://www.amazon.com",
+  hosts: ["amazon.com"],
+  domain: "amazon.com",
+};
+const FACEBOOK: ResolvedSite = {
+  name: "facebook-com",
+  title: "Facebook",
+  baseUrl: "https://www.facebook.com",
+  hosts: ["facebook.com"],
+  domain: "facebook.com",
+};
+
+function el(partial: Partial<AgentElement> & { id: string; name: string; role?: string }): AgentElement {
+  return {
+    role: "button",
+    tag: "button",
+    rect: RECT,
+    inViewport: true,
+    ...partial,
+  };
+}
+
+function item(partial: Partial<AgentItem> & { title: string }): AgentItem {
+  return { text: partial.title, ...partial };
+}
+
+function page(partial: Partial<AgentPage> & { url: string }): AgentPage {
+  return {
+    title: "",
+    text: "",
+    viewport: { width: 1280, height: 800, dpr: 1 },
+    elements: [],
+    items: [],
+    ...partial,
+  };
+}
+
+const nav = (url: string, key: string): AgentHistoryEntry => ({
+  type: "action",
+  action: "navigate",
+  key,
+  ok: true,
+  url: "about:blank",
+  urlAfter: url,
+  detail: `Open ${url}`,
+});
+
+const answer = (questionId: string, optionId: string): AgentHistoryEntry => ({
+  type: "answer",
+  questionId,
+  optionId,
+  url: "https://www.amazon.com/dp/B1",
+});
+
+describe("agent task parsing", () => {
+  test("size 14 socks added to an Amazon account is an add-to-cart task", () => {
+    const task = parseAgentTask("find size 14 socks and add them to my amazon account");
+    assert.equal(task.action, "add_to_cart");
+    assert.equal(task.site, "amazon");
+    assert.equal(task.size, "14");
+    assert.equal(task.query, "size 14 socks");
+    assert.equal(task.wantsCheckout, undefined);
+  });
+
+  test("item after the add verb is kept when the site is named first", () => {
+    const task = parseAgentTask("Go to Amazon and add size 14 socks to my cart");
+    assert.equal(task.action, "add_to_cart");
+    assert.equal(task.site, "amazon");
+    assert.equal(task.query, "size 14 socks");
+    assert.equal(task.size, "14");
+  });
+
+  test("checkout request sets wantsCheckout", () => {
+    const task = parseAgentTask("add size 14 socks to my cart and go to checkout");
+    assert.equal(task.action, "add_to_cart");
+    assert.equal(task.wantsCheckout, true);
+    assert.equal(task.query, "size 14 socks");
+  });
+
+  test("Facebook PC request keeps site, cheapest and radius", () => {
+    const task = parseAgentTask("go to facebook and find the cheapest 3060 pc within 100 miles");
+    assert.equal(task.action, "find");
+    assert.equal(task.site, "facebook");
+    assert.equal(task.query, "3060 pc");
+    assert.equal(task.cheapest, true);
+    assert.equal(task.withinMiles, 100);
+    assert.equal(task.shoppingIntent, true);
+    assert.equal(task.informational, undefined);
+  });
+
+  test("fun vacation is informational and unsited", () => {
+    const task = parseAgentTask("find me a fun vacation");
+    assert.equal(task.action, "find");
+    assert.equal(task.site, undefined);
+    assert.equal(task.query, "fun vacation");
+    assert.equal(task.informational, true);
+    assert.equal(task.shoppingIntent, undefined);
+  });
+
+  test("buy request keeps max price and removes filler words", () => {
+    const task = parseAgentTask("go to amazon and buy a 3060 pc under $800");
+    assert.equal(task.action, "buy");
+    assert.equal(task.site, "amazon");
+    assert.equal(task.query, "3060 pc");
+    assert.equal(task.maxPrice, 800);
+  });
+
+  test("domain and URL sites are recognized", () => {
+    const domain = parseAgentTask("open facebook.com and search for a 3060 pc");
+    assert.equal(domain.site, "facebook.com");
+    assert.equal(domain.siteUrl, "https://facebook.com");
+    const url = parseAgentTask("visit https://example.test/deals and find socks");
+    assert.equal(url.siteUrl, "https://example.test");
+    assert.equal(url.site, "example.test");
+    assert.equal(url.query, "socks");
+  });
+});
+
+describe("OCR label matching and verification decisions", () => {
+  test("exact and noisy labels score high; different labels score low", () => {
+    assert.equal(labelMatchScore("Add to Cart", "Add to Cart"), 1);
+    assert.ok(labelMatchScore("Add to Cart", "Add to Cart\n$12.99") >= 0.72);
+    assert.ok(labelMatchScore("Add to Cart", "AddtoCart") >= 0.7);
+    assert.ok(labelMatchScore("Add to Cart", "Delete Account") < 0.35);
+  });
+
+  test("decideVerification requires crop or full-page agreement", () => {
+    assert.equal(decideVerification("Add to Cart", "Add to Cart", "Add to Cart").verdict, "match");
+    assert.equal(decideVerification("Add to Cart", "", "Add to Cart").verdict, "match");
+    assert.equal(decideVerification("Add to Cart", "Add to Cart", "").verdict, "match");
+    assert.equal(decideVerification("Add to Cart", "Add to Cart", "Delete Account").verdict, "mismatch");
+    assert.equal(decideVerification("Add to Cart", "Delete Account", "Delete Account").verdict, "mismatch");
+    assert.equal(decideVerification("Add to Cart", "", "").verdict, "no-text");
+    assert.equal(decideVerification("", "", "").verdict, "mismatch");
+  });
+
+  test("verifyClickWithOcr uses full-page and crop OCR lines near the candidate", async () => {
+    const engine: OcrEngine = {
+      name: "fake-ocr",
+      available: () => true,
+      recognize: async () => ({
+        engine: "fake-ocr",
+        lines: [{ text: "Add to Cart", x: 110, y: 205, width: 100, height: 20 }],
+        crops: {
+          target: [{ text: "Add to Cart", x: 110, y: 205, width: 100, height: 20 }],
+        },
+      }),
+    };
+    const res = await verifyClickWithOcr({
+      png: Buffer.from("not-a-real-png"),
+      viewport: { width: 1280, height: 800, dpr: 1 },
+      candidate: { elementId: "e1", name: "Add to Cart", rect: RECT },
+      ocr: engine,
+    });
+    assert.equal(res.verdict, "match");
+    assert.equal(res.accessibleName, "Add to Cart");
+    assert.equal(res.cropOcr, "Add to Cart");
+    assert.match(res.summary, /Accessibility “Add to Cart”/);
+    assert.match(res.summary, /Crop OCR “Add to Cart”/);
+
+    const badEngine: OcrEngine = {
+      name: "fake-ocr",
+      available: () => true,
+      recognize: async () => ({
+        engine: "fake-ocr",
+        lines: [{ text: "Delete Account", x: 110, y: 205, width: 110, height: 20 }],
+        crops: { target: [{ text: "Delete Account", x: 110, y: 205, width: 110, height: 20 }] },
+      }),
+    };
+    const bad = await verifyClickWithOcr({
+      png: Buffer.from("not-a-real-png"),
+      viewport: { width: 1280, height: 800, dpr: 1 },
+      candidate: { elementId: "e1", name: "Add to Cart", rect: RECT },
+      ocr: badEngine,
+    });
+    assert.equal(bad.verdict, "mismatch");
+    assert.match(bad.summary, /mismatch; click blocked/);
+  });
+
+  test("unavailable OCR is reported, never a silent pass", async () => {
+    const res = await verifyClickWithOcr({
+      png: Buffer.from("x"),
+      candidate: { name: "Add to Cart", rect: RECT },
+      ocr: createNoOcrEngine(),
+    });
+    assert.equal(res.verdict, "unavailable");
+    assert.equal(res.engine, "none");
+    assert.match(res.summary, /accessibility check only/);
+    assert.equal(ocrStatus(createNoOcrEngine()).available, false);
+  });
+});
+
+describe("agent planner: Amazon size 14 socks", () => {
+  const task = parseAgentTask("find size 14 socks and add them to my amazon account");
+
+  test("uses an api-anything search URL when the resolved site has one", () => {
+    const resolved: ResolvedSite = { ...AMAZON, searchUrl: "https://www.amazon.com/s?k={k}", opName: "search" };
+    const decision = planAgentStep({
+      task,
+      page: page({ url: "https://www.google.com/" }),
+      history: [],
+      resolved,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.amazon.com/s?k={k}");
+    assert.match(decision.action.key ?? "", /^site-search:/);
+    assert.match(decision.note ?? "", /api-anything spec amazon\.search/);
+  });
+
+  test("search results with Add to Cart cards are compared before a product is opened", () => {
+    const results = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com: size 14 socks",
+      items: [
+        item({
+          title: "Merino Wool Socks Size 14",
+          href: "https://www.amazon.com/dp/B1",
+          price: 12.99,
+          elementId: "e1",
+        }),
+        item({ title: "Cotton Crew Socks Size 14", href: "https://www.amazon.com/dp/B2", price: 9.5, elementId: "e2" }),
+        item({ title: "Running Socks Size 14", href: "https://www.amazon.com/dp/B3", price: 15, elementId: "e3" }),
+      ],
+      elements: [
+        el({
+          id: "e1",
+          name: "Merino Wool Socks Size 14",
+          role: "link",
+          href: "https://www.amazon.com/dp/B1",
+          context: "Merino Wool Socks Size 14 $12.99 Add to Cart",
+        }),
+        el({
+          id: "e2",
+          name: "Cotton Crew Socks Size 14",
+          role: "link",
+          href: "https://www.amazon.com/dp/B2",
+          context: "Cotton Crew Socks Size 14 $9.50 Add to Cart",
+        }),
+        el({
+          id: "e3",
+          name: "Running Socks Size 14",
+          role: "link",
+          href: "https://www.amazon.com/dp/B3",
+          context: "Running Socks Size 14 $15.00 Add to Cart",
+        }),
+        el({ id: "e4", name: "Add to Cart" }),
+        el({ id: "e5", name: "Add to Cart" }),
+      ],
+    });
+    const decision = planAgentStep({
+      task,
+      page: results,
+      history: [nav("https://www.amazon.com/s?k=size+14+socks", "site-search:amazon:size 14 socks")],
+      resolved: AMAZON,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    // All three match the query; no sponsored flags, so the cheapest relevant item is first.
+    assert.equal(decision.action.url, "https://www.amazon.com/dp/B2");
+  });
+
+  test("product page selects size 14, asks before Add to Cart, then clicks once", () => {
+    const product = page({
+      url: "https://www.amazon.com/dp/B1",
+      title: "Merino Wool Socks Size 14 - Amazon.com",
+      text: "Merino Wool Socks Size 14 $12.99 In Stock",
+      elements: [
+        el({ id: "s1", name: "Size", role: "combobox", tag: "select", options: ["Select Size", "13", "14", "15"] }),
+        el({ id: "b1", name: "Add to Cart" }),
+      ],
+    });
+    const history: AgentHistoryEntry[] = [
+      nav("https://www.amazon.com/s?k=size+14+socks", "site-search:amazon:size 14 socks"),
+      nav("https://www.amazon.com/dp/B1", "nav:https://www.amazon.com/dp/B1"),
+    ];
+    const size = planAgentStep({ task, page: product, history, resolved: AMAZON });
+    assert.equal(size.type, "action");
+    if (size.type !== "action") return;
+    assert.equal(size.action.kind, "select");
+    if (size.action.kind !== "select") return;
+    assert.equal(size.action.elementId, "s1");
+    assert.equal(size.action.value, "14");
+    const sizeKey = size.action.key!;
+    assert.match(sizeKey, /^select:/);
+
+    const afterSize = [
+      ...history,
+      {
+        type: "action",
+        action: "select",
+        key: sizeKey,
+        ok: true,
+        url: product.url,
+        urlAfter: product.url,
+        expectedName: "Size",
+        detail: 'Choose "14"',
+      } satisfies AgentHistoryEntry,
+    ];
+    const question = planAgentStep({ task, page: product, history: afterSize, resolved: AMAZON });
+    assert.equal(question.type, "question");
+    if (question.type !== "question") return;
+    assert.equal(question.question.kind, "confirm");
+    assert.equal(question.question.options[0]?.id, "confirm");
+    assert.match(question.question.prompt, /Add .*Add to Cart.* to your cart\?/);
+
+    const confirmHistory = [...afterSize, answer(question.question.id, "confirm")];
+    const click = planAgentStep({ task, page: product, history: confirmHistory, resolved: AMAZON });
+    assert.equal(click.type, "action");
+    if (click.type !== "action") return;
+    assert.equal(click.action.kind, "click");
+    if (click.action.kind !== "click") return;
+    assert.equal(click.action.elementId, "b1");
+    assert.equal(click.action.expectedName, "Add to Cart");
+    const clickKey = click.action.key!;
+    assert.match(clickKey, /^click:.*:add to cart:cart$/);
+
+    // If the page does not show a confirmation after the click, stop: never click twice.
+    const afterClick = [
+      ...confirmHistory,
+      {
+        type: "action",
+        action: "click",
+        key: clickKey,
+        ok: true,
+        url: product.url,
+        urlAfter: product.url,
+        expectedName: "Add to Cart",
+        detail: 'Click "Add to Cart"',
+        verdict: "match",
+      } satisfies AgentHistoryEntry,
+    ];
+    const stop = planAgentStep({ task, page: product, history: afterClick, resolved: AMAZON });
+    assert.equal(stop.type, "done");
+    if (stop.type === "done") assert.match(stop.summary, /clicked the cart button once/);
+
+    // When the page confirms, report success without clicking again.
+    const confirmed = { ...product, text: "Added to cart. Subtotal (1 item) $12.99" };
+    const done = planAgentStep({ task, page: confirmed, history: afterClick, resolved: AMAZON });
+    assert.equal(done.type, "done");
+    if (done.type === "done") {
+      assert.match(done.summary, /Added to cart/);
+      assert.match(done.summary, /Nothing was purchased/);
+    }
+  });
+
+  test("an OCR mismatch blocks the cart button instead of clicking it", () => {
+    const product = page({
+      url: "https://www.amazon.com/dp/B1",
+      title: "Merino Wool Socks Size 14 - Amazon.com",
+      text: "Merino Wool Socks Size 14 $12.99 In Stock",
+      elements: [el({ id: "b1", name: "Add to Cart" })],
+    });
+    const q = planAgentStep({
+      task,
+      page: product,
+      history: [nav("https://www.amazon.com/dp/B1", "nav:https://www.amazon.com/dp/B1")],
+      resolved: AMAZON,
+    });
+    assert.equal(q.type, "question");
+    if (q.type !== "question") return;
+    const qid = q.question.id;
+    const history: AgentHistoryEntry[] = [
+      nav("https://www.amazon.com/dp/B1", "nav:https://www.amazon.com/dp/B1"),
+      answer(qid, "confirm"),
+      {
+        type: "verification",
+        ok: false,
+        key: "click:https://www.amazon.com/dp/b1:add to cart:cart",
+        elementId: "b1",
+        expectedName: "Add to Cart",
+        url: product.url,
+        verdict: "mismatch",
+        detail: "Accessibility “Add to Cart” · OCR “Delete” · mismatch; click blocked.",
+      },
+    ];
+    const decision = planAgentStep({ task, page: product, history, resolved: AMAZON });
+    assert.equal(decision.type, "done");
+    if (decision.type === "done") {
+      assert.match(decision.summary, /OCR and accessibility did not agree on the Add to Cart button/);
+      assert.match(decision.summary, /Nothing was added/);
+    }
+    assert.ok(
+      !history.some((h) => h.type === "action" && h.key === "click:https://www.amazon.com/dp/b1:add to cart:cart"),
+    );
+  });
+
+  test("an OCR mismatch on a size button does not loop or skip to the cart", () => {
+    const product = page({
+      url: "https://www.amazon.com/dp/B1",
+      title: "Merino Wool Socks Size 14 - Amazon.com",
+      text: "Merino Wool Socks Size 14 $12.99 In Stock",
+      elements: [el({ id: "s14", name: "14", role: "button", tag: "button" }), el({ id: "b1", name: "Add to Cart" })],
+    });
+    const base: AgentHistoryEntry[] = [nav("https://www.amazon.com/dp/B1", "nav:https://www.amazon.com/dp/B1")];
+    const first = planAgentStep({ task, page: product, history: base, resolved: AMAZON });
+    assert.equal(first.type, "action");
+    if (first.type !== "action") return;
+    assert.equal(first.action.kind, "click");
+    if (first.action.kind !== "click") return;
+    assert.equal(first.action.expectedName, "14");
+    const sizeKey = first.action.key!;
+
+    const mismatch: AgentHistoryEntry = {
+      type: "verification",
+      ok: false,
+      key: sizeKey,
+      elementId: "s14",
+      expectedName: "14",
+      url: product.url,
+      verdict: "mismatch",
+      detail: "Accessibility “14” · OCR “Delete” · mismatch; click blocked.",
+    };
+    const afterFail = planAgentStep({ task, page: product, history: [...base, mismatch], resolved: AMAZON });
+    assert.equal(afterFail.type, "action");
+    if (afterFail.type !== "action") return;
+    assert.equal(afterFail.action.kind, "back");
+    assert.notEqual(afterFail.action.key, sizeKey);
+    if (afterFail.action.key) {
+      const done = planAgentStep({
+        task,
+        page: product,
+        history: [
+          ...base,
+          mismatch,
+          {
+            type: "action",
+            action: "back",
+            key: afterFail.action.key,
+            ok: true,
+            url: product.url,
+            urlAfter: product.url,
+          },
+        ],
+        resolved: AMAZON,
+      });
+      assert.equal(done.type, "done");
+      if (done.type === "done") assert.match(done.summary, /does not show size 14/);
+    }
+  });
+
+  test("a result link ending in the size is not clicked as a size option", () => {
+    const listing = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com : size 14 socks",
+      text: "Cotton Socks Size 14 $9.50",
+      items: [
+        item({
+          title: "Cotton Socks Size 14",
+          href: "https://www.amazon.com/dp/B2",
+          price: 9.5,
+          elementId: "r2",
+        }),
+      ],
+      elements: [
+        el({
+          id: "r2",
+          name: "Cotton Socks Size 14",
+          role: "link",
+          tag: "a",
+          href: "https://www.amazon.com/dp/B2",
+          context: "Cotton Socks Size 14 $9.50 Add to Cart",
+        }),
+        el({ id: "c2", name: "Add to Cart", role: "button", tag: "button", context: "Cotton Socks Size 14 $9.50" }),
+      ],
+    });
+    const decision = planAgentStep({
+      task,
+      page: listing,
+      history: [nav(listing.url, "nav:https://www.amazon.com/s?k=size+14+socks")],
+      resolved: AMAZON,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.ok(!(decision.action.kind === "click" && decision.action.say?.startsWith("Choosing size")));
+    assert.ok(decision.action.kind === "navigate" || decision.action.kind === "click");
+  });
+
+  test("a buy task with Add to Cart asks for the cart write, not the final purchase", () => {
+    const buyTask = parseAgentTask("go to amazon and buy size 14 socks");
+    const product = page({
+      url: "https://www.amazon.com/dp/B1",
+      title: "Merino Wool Socks Size 14",
+      text: "Merino Wool Socks Size 14 $12.99",
+      elements: [el({ id: "b1", name: "Add to Cart" })],
+    });
+    const decision = planAgentStep({
+      task: buyTask,
+      page: product,
+      history: [nav("https://www.amazon.com/dp/B1", "nav:https://www.amazon.com/dp/B1")],
+      resolved: AMAZON,
+    });
+    assert.equal(decision.type, "question");
+    if (decision.type !== "question") return;
+    assert.equal(decision.question.kind, "confirm");
+  });
+
+  test("Buy Now is a final purchase step and needs explicit confirmation once", () => {
+    const product = page({
+      url: "https://www.amazon.com/dp/B9",
+      title: "Gaming PC RTX 3060",
+      text: "Gaming PC RTX 3060 $699",
+      elements: [el({ id: "buy", name: "Buy Now" })],
+    });
+    const buyTask = parseAgentTask("go to amazon and buy a 3060 pc");
+    const base: AgentHistoryEntry[] = [nav("https://www.amazon.com/dp/B9", "nav:https://www.amazon.com/dp/B9")];
+    const q = planAgentStep({ task: buyTask, page: product, history: base, resolved: AMAZON });
+    assert.equal(q.type, "question");
+    if (q.type !== "question") return;
+    assert.equal(q.question.kind, "purchase");
+    const qid = q.question.id;
+    const click = planAgentStep({
+      task: buyTask,
+      page: product,
+      history: [...base, answer(qid, "confirm")],
+      resolved: AMAZON,
+    });
+    assert.equal(click.type, "action");
+    if (click.type !== "action") return;
+    assert.equal(click.action.kind, "click");
+    if (click.action.kind !== "click") return;
+    assert.match(click.action.key ?? "", /^final:/);
+    assert.equal(click.action.expectedName, "Buy Now");
+
+    const clicked: AgentHistoryEntry[] = [
+      ...base,
+      answer(qid, "confirm"),
+      {
+        type: "action",
+        action: "click",
+        key: click.action.key,
+        ok: true,
+        url: product.url,
+        urlAfter: product.url,
+        expectedName: "Buy Now",
+        detail: 'Click "Buy Now"',
+      },
+    ];
+    const done = planAgentStep({
+      task: buyTask,
+      page: { ...product, title: "Order confirmation" },
+      history: clicked,
+      resolved: AMAZON,
+    });
+    assert.equal(done.type, "done");
+    if (done.type === "done") assert.match(done.summary, /order confirmation/);
+    // No new click is proposed after the final click.
+    const again = planAgentStep({ task: buyTask, page: product, history: clicked, resolved: AMAZON });
+    assert.equal(again.type, "done");
+  });
+});
+
+describe("agent planner: pauses and checkout", () => {
+  test("login page pauses and asks the user to sign in", () => {
+    const p = page({
+      url: "https://www.facebook.com/login/",
+      title: "Log in to Facebook",
+      elements: [
+        el({ id: "e1", name: "Email", role: "textbox", tag: "input", type: "email" }),
+        el({ id: "e2", name: "Password", role: "textbox", tag: "input", type: "password", sensitive: true }),
+      ],
+    });
+    assert.equal(isLoginPage(p), true);
+    const decision = planAgentStep({
+      task: parseAgentTask("go to facebook and find a 3060 pc"),
+      page: p,
+      history: [],
+      resolved: FACEBOOK,
+    });
+    assert.equal(decision.type, "question");
+    if (decision.type !== "question") return;
+    assert.equal(decision.question.kind, "login");
+    assert.equal(decision.question.options[0]?.id, "logged-in");
+  });
+
+  test("payment field pauses without proposing any fill", () => {
+    const p = page({
+      url: "https://www.amazon.com/checkout/payment",
+      title: "Checkout",
+      elements: [
+        el({
+          id: "c1",
+          name: "Card number",
+          role: "textbox",
+          tag: "input",
+          type: "text",
+          autocomplete: "cc-number",
+          sensitive: true,
+        }),
+      ],
+    });
+    assert.equal(isPaymentPage(p), true);
+    const decision = planAgentStep({
+      task: parseAgentTask("buy size 14 socks on amazon"),
+      page: p,
+      history: [],
+      resolved: AMAZON,
+    });
+    assert.equal(decision.type, "question");
+    if (decision.type !== "question") return;
+    assert.equal(decision.question.kind, "payment");
+    assert.equal(decision.question.options[0]?.id, "payment-done");
+  });
+
+  test("final place-order button on a checkout page needs confirmation", () => {
+    const task = parseAgentTask("add size 14 socks to my amazon cart and go to checkout");
+    const p = page({
+      url: "https://www.amazon.com/checkout/review",
+      title: "Checkout - Review your order",
+      text: "Review your order. Total $12.99",
+      elements: [el({ id: "place", name: "Place your order" })],
+    });
+    const history: AgentHistoryEntry[] = [nav(p.url, `nav:${p.url}`)];
+    const q = planAgentStep({ task, page: p, history, resolved: AMAZON });
+    assert.equal(q.type, "question");
+    if (q.type !== "question") return;
+    assert.equal(q.question.kind, "purchase");
+    const qid = q.question.id;
+    // Cancel stops.
+    const stopped = planAgentStep({ task, page: p, history: [...history, answer(qid, "stop")], resolved: AMAZON });
+    assert.equal(stopped.type, "done");
+    if (stopped.type === "done") assert.match(stopped.summary, /Stopped before purchase/);
+    // Confirm sends the final click once.
+    const click = planAgentStep({ task, page: p, history: [...history, answer(qid, "confirm")], resolved: AMAZON });
+    assert.equal(click.type, "action");
+    if (click.type !== "action") return;
+    assert.equal(click.action.kind, "click");
+    if (click.action.kind !== "click") return;
+    assert.equal(click.action.expectedName, "Place your order");
+    assert.match(click.action.key ?? "", /^final:/);
+    const after = [
+      ...history,
+      answer(qid, "confirm"),
+      {
+        type: "action",
+        action: "click",
+        key: click.action.key,
+        ok: true,
+        url: p.url,
+        urlAfter: p.url,
+        expectedName: "Place your order",
+        detail: 'Click "Place your order"',
+      } satisfies AgentHistoryEntry,
+    ];
+    const done = planAgentStep({ task, page: p, history: after, resolved: AMAZON });
+    assert.equal(done.type, "done");
+    if (done.type === "done") assert.match(done.summary, /sent once/);
+    // OCR mismatch on the final button means nothing was ordered.
+    const mismatch = planAgentStep({
+      task,
+      page: p,
+      history: [
+        ...history,
+        answer(qid, "confirm"),
+        {
+          type: "verification",
+          ok: false,
+          key: click.action.key,
+          expectedName: "Place your order",
+          url: p.url,
+          verdict: "mismatch",
+          detail: "mismatch",
+        },
+      ],
+      resolved: AMAZON,
+    });
+    assert.equal(mismatch.type, "done");
+    if (mismatch.type === "done") assert.match(mismatch.summary, /Nothing was ordered/);
+  });
+
+  test("a payment-method banner on a search page does not pause as a payment page", () => {
+    const task = parseAgentTask("go to amazon and find size 14 socks");
+    const search = page({
+      url: "https://www.amazon.com/s?k=size+14+socks",
+      title: "Amazon.com : size 14 socks",
+      text: "Your Prime benefits are suspended. Add a valid payment method to regain access. Results for size 14 socks $9.50",
+      elements: [
+        el({ id: "q", name: "Search", role: "searchbox", tag: "input", type: "search", filled: false }),
+        el({ id: "gift", name: "Gift Cards", role: "link", tag: "a", href: "https://www.amazon.com/gift-cards" }),
+        el({ id: "pay", name: "Payment options", role: "link", tag: "a", href: "https://www.amazon.com/payment" }),
+      ],
+    });
+    assert.equal(isPaymentPage(search), false);
+    const decision = planAgentStep({
+      task,
+      page: search,
+      history: [nav(search.url, "nav:https://www.amazon.com/s?k=size+14+socks")],
+      resolved: AMAZON,
+    });
+    assert.ok(!(decision.type === "question" && decision.question.kind === "payment"));
+  });
+
+  test("an Amazon bot-check page pauses and asks the user to clear it", () => {
+    const p = page({
+      url: "https://www.amazon.com/checkpoint/continue?token=abc",
+      title: "Amazon.com",
+      text: `${Array.from({ length: 300 }, (_, i) => `skip link ${i}`).join(" ")} Check the box to continue. I am human`,
+    });
+    assert.equal(isSecurityCheck(p), true);
+    const decision = planAgentStep({
+      task: parseAgentTask("go to amazon and find size 14 socks"),
+      page: p,
+      history: [nav(p.url, `nav:${p.url}`)],
+      resolved: AMAZON,
+    });
+    assert.equal(decision.type, "question");
+    if (decision.type !== "question") return;
+    assert.equal(decision.question.kind, "choice");
+    assert.match(decision.question.prompt, /security check/i);
+  });
+
+  test("consent banner is dismissed before shopping steps", () => {
+    const p = page({
+      url: "https://www.facebook.com/",
+      title: "Facebook",
+      text: "Allow the use of cookies from Facebook on this browser?",
+      elements: [
+        el({ id: "c", name: "Decline optional cookies" }),
+        el({ id: "log", name: "Log In", role: "link", href: "https://www.facebook.com/login" }),
+      ],
+    });
+    const decision = planAgentStep({
+      task: parseAgentTask("go to facebook and find a 3060 pc"),
+      page: p,
+      history: [nav(p.url, "site:https://www.facebook.com")],
+      resolved: FACEBOOK,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "click");
+    if (decision.action.kind !== "click") return;
+    assert.equal(decision.action.elementId, "c");
+  });
+});
+
+describe("agent planner: Facebook 3060 PC within 100 miles", () => {
+  const task = parseAgentTask("go to facebook and find the cheapest 3060 pc within 100 miles");
+
+  test("starts at the resolved Facebook site", () => {
+    const decision = planAgentStep({
+      task,
+      page: page({ url: "https://www.google.com/" }),
+      history: [],
+      resolved: FACEBOOK,
+    });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.facebook.com");
+  });
+
+  test("filters by 100 miles, ignores sponsored, and opens the cheapest", () => {
+    const results = page({
+      url: "https://www.facebook.com/marketplace/search/?query=3060%20pc",
+      title: "Marketplace",
+      items: [
+        item({
+          title: "RTX 3060 Gaming PC",
+          href: "https://www.facebook.com/marketplace/item/1",
+          price: 650,
+          distanceMiles: 30,
+          elementId: "e1",
+        }),
+        item({
+          title: "RTX 3060 PC far away",
+          href: "https://www.facebook.com/marketplace/item/2",
+          price: 450,
+          distanceMiles: 130,
+          elementId: "e2",
+        }),
+        item({
+          title: "3060 PC budget build",
+          href: "https://www.facebook.com/marketplace/item/3",
+          price: 520,
+          distanceMiles: 80,
+          elementId: "e3",
+        }),
+        item({
+          title: "Sponsored 3060 PC",
+          href: "https://www.facebook.com/marketplace/item/4",
+          price: 300,
+          distanceMiles: 20,
+          sponsored: true,
+          elementId: "e4",
+        }),
+      ],
+      elements: [
+        el({ id: "e1", name: "RTX 3060 Gaming PC", role: "link", href: "https://www.facebook.com/marketplace/item/1" }),
+      ],
+    });
+    const history = [nav("https://www.facebook.com", "site:https://www.facebook.com")];
+    const decision = planAgentStep({ task, page: results, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "navigate");
+    if (decision.action.kind !== "navigate") return;
+    assert.equal(decision.action.url, "https://www.facebook.com/marketplace/item/3");
+  });
+
+  test("a result with a javascript link is clicked by element instead of navigated", () => {
+    const results = page({
+      url: "https://www.facebook.com/marketplace/search/?query=3060%20pc",
+      title: "Marketplace",
+      items: [
+        item({
+          title: "RTX 3060 Gaming PC",
+          href: "javascript:void(0)",
+          price: 600,
+          distanceMiles: 20,
+          elementId: "e9",
+        }),
+      ],
+      elements: [
+        el({
+          id: "e9",
+          name: "RTX 3060 Gaming PC",
+          role: "link",
+          href: "javascript:void(0)",
+          context: "RTX 3060 Gaming PC $600 · 20 miles",
+        }),
+      ],
+    });
+    const history = [nav("https://www.facebook.com", "site:https://www.facebook.com")];
+    const decision = planAgentStep({ task, page: results, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "click");
+    if (decision.action.kind !== "click") return;
+    assert.equal(decision.action.elementId, "e9");
+  });
+
+  test("opens the chosen listing and reports price and distance", () => {
+    const listing = page({
+      url: "https://www.facebook.com/marketplace/item/3",
+      title: "RTX 3060 Gaming PC - Marketplace",
+      text: "RTX 3060 Gaming PC $520 · 80 miles away · Los Angeles, CA",
+    });
+    const history = [
+      nav("https://www.facebook.com", "site:https://www.facebook.com"),
+      nav(listing.url, `nav:${listing.url}`),
+    ];
+    const decision = planAgentStep({ task, page: listing, history, resolved: FACEBOOK });
+    assert.equal(decision.type, "done");
+    if (decision.type !== "done") return;
+    assert.match(decision.summary, /RTX 3060 Gaming PC/);
+    assert.match(decision.summary, /\$520/);
+    assert.match(decision.summary, /80 miles/);
+  });
+
+  test("a page without a distance gets a clear warning", () => {
+    const listing = page({
+      url: "https://www.facebook.com/marketplace/item/3",
+      title: "RTX 3060 Gaming PC - Marketplace",
+      text: "RTX 3060 Gaming PC $520 · Los Angeles, CA",
+    });
+    const decision = planAgentStep({
+      task,
+      page: listing,
+      history: [nav(listing.url, `nav:${listing.url}`)],
+      resolved: FACEBOOK,
+    });
+    assert.equal(decision.type, "done");
+    if (decision.type === "done") assert.match(decision.summary, /does not show a distance/);
+  });
+});
+
+describe("agent planner: informational search", () => {
+  const task = parseAgentTask("find me a fun vacation");
+
+  test("searches Google, asks which result to open, then opens it", () => {
+    const start = page({ url: "https://example.com/" });
+    const search = planAgentStep({ task, page: start, history: [] });
+    assert.equal(search.type, "action");
+    if (search.type !== "action") return;
+    assert.equal(search.action.kind, "navigate");
+    if (search.action.kind !== "navigate") return;
+    assert.equal(search.action.url, "https://www.google.com/search?q=fun%20vacation");
+
+    const google = page({
+      url: "https://www.google.com/search?q=fun+vacation",
+      title: "fun vacation - Google Search",
+      elements: [
+        el({
+          id: "g1",
+          name: "25 Fun Vacation Ideas for 2027",
+          role: "link",
+          href: "https://travel.example/fun-vacations",
+          context: "25 Fun Vacation Ideas for 2027 travel.example",
+        }),
+        el({
+          id: "g2",
+          name: "Cheap beach vacations",
+          role: "link",
+          href: "https://other.example/beach",
+          context: "Cheap beach vacations other.example",
+        }),
+        el({
+          id: "g3",
+          name: "Sign in",
+          role: "link",
+          href: "https://accounts.google.com/ServiceLogin",
+          context: "Sign in",
+        }),
+      ],
+    });
+    const history = [nav(google.url, "search:fun vacation")];
+    const question = planAgentStep({ task, page: google, history });
+    assert.equal(question.type, "question");
+    if (question.type !== "question") return;
+    assert.equal(question.question.kind, "choice");
+    assert.ok(question.question.options.some((o) => o.id === "result-1"));
+    assert.ok(question.question.options.some((o) => o.id === "stop"));
+    const qid = question.question.id;
+
+    const open = planAgentStep({ task, page: google, history: [...history, answer(qid, "result-1")] });
+    assert.equal(open.type, "action");
+    if (open.type !== "action") return;
+    assert.equal(open.action.kind, "navigate");
+    if (open.action.kind !== "navigate") return;
+    assert.equal(open.action.url, "https://travel.example/fun-vacations");
+
+    // The opened article reports done even when its title does not repeat the search words.
+    const article = page({
+      url: "https://travel.example/fun-vacations",
+      title: "Top Escapes",
+      text: "Pack your bags for a week away.",
+    });
+    const done = planAgentStep({
+      task,
+      page: article,
+      history: [...history, answer(qid, "result-1"), nav(article.url, `nav:${article.url}`)],
+    });
+    assert.equal(done.type, "done");
+    if (done.type === "done") assert.match(done.summary, /Top Escapes/);
+  });
+
+  test("a search form is filled when no results could be read", () => {
+    const google = page({
+      url: "https://www.google.com/search?q=fun+vacation",
+      title: "Google",
+      elements: [el({ id: "q", name: "Search", role: "searchbox", tag: "input", type: "search", filled: false })],
+    });
+    const decision = planAgentStep({ task, page: google, history: [nav(google.url, "search:fun vacation")] });
+    assert.equal(decision.type, "action");
+    if (decision.type !== "action") return;
+    assert.equal(decision.action.kind, "fill");
+    if (decision.action.kind !== "fill") return;
+    assert.equal(decision.action.elementId, "q");
+    assert.equal(decision.action.text, "fun vacation");
+    assert.equal(decision.action.submit, true);
+  });
+});
+
+describe("extension manifest and server", () => {
+  test("manifest key gives the fixed extension ID the server pairs with", () => {
+    const manifestPath = join(ROOT, "extension", "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      key: string;
+      manifest_version: number;
+      side_panel: { default_path: string };
+      content_scripts: { js: string[] }[];
+    };
+    assert.equal(manifest.manifest_version, 3);
+    const hash = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32);
+    const id = [...hash].map((c) => String.fromCharCode(97 + Number.parseInt(c, 16))).join("");
+    assert.equal(id, EXTENSION_ID);
+    assert.equal(id, "nbhbcnjgkopbjbdcengeljinjeggoecp");
+    assert.equal(EXTENSION_ORIGIN, `chrome-extension://${id}`);
+    for (const rel of [
+      "extension/background.js",
+      "extension/content.js",
+      "extension/sidepanel.html",
+      "extension/sidepanel.css",
+      "extension/sidepanel.js",
+      "extension/mic.html",
+      "extension/mic.css",
+      "extension/mic.js",
+      "extension/icons/icon16.png",
+      "extension/icons/icon32.png",
+      "extension/icons/icon48.png",
+      "extension/icons/icon128.png",
+    ]) {
+      assert.equal(existsSync(join(ROOT, rel)), true, `${rel} exists`);
+    }
+    const panel = readFileSync(join(ROOT, "extension", "sidepanel.html"), "utf8");
+    assert.match(panel, /id="voice-toggle"/);
+    assert.match(panel, /id="stop-button"/);
+    assert.match(panel, /id="task-input"/);
+    const panelScript = readFileSync(join(ROOT, "extension", "sidepanel.js"), "utf8");
+    assert.match(panelScript, /openMicPermissionWindow/);
+    assert.match(panelScript, /mic\.html/);
+    assert.match(panelScript, /AA_MIC_GRANTED/);
+    assert.match(panelScript, /AA_REVEAL/);
+    const micPage = readFileSync(join(ROOT, "extension", "mic.js"), "utf8");
+    assert.match(micPage, /getUserMedia\(\{ audio: true \}\)/);
+    const content = readFileSync(join(ROOT, "extension", "content.js"), "utf8");
+    assert.match(content, /I will not type into a password or payment field/);
+    assert.match(content, /isSensitiveField/);
+    assert.match(content, /AA_REVEAL/);
+    assert.match(content, /scrollIntoView\(\{ block: "center"/);
+  });
+
+  test("AgentEngine resolves a site through the catalog and plans a navigation", async () => {
+    const catalog: PilotCatalog = {
+      lookup: async (): Promise<PilotSiteCandidate[]> => [
+        { site: "amazon", title: "Amazon", baseUrl: "https://www.amazon.com", hosts: ["amazon.com"] },
+      ],
+      operations: (): PilotOperationInfo[] => [],
+    } as unknown as PilotCatalog;
+    const engine = new AgentEngine({ catalog, ocr: createNoOcrEngine() });
+    const res = await engine.plan(
+      "go to amazon and add size 14 socks to my cart",
+      page({ url: "https://www.google.com/" }),
+      [],
+    );
+    assert.equal(res.task.site, "amazon");
+    assert.equal(res.task.action, "add_to_cart");
+    assert.equal(res.decision.type, "action");
+    if (res.decision.type === "action") {
+      assert.equal(res.decision.action.kind, "navigate");
+      if (res.decision.action.kind === "navigate") assert.equal(res.decision.action.url, "https://www.amazon.com");
+    }
+  });
+
+  test("server pairs only with the extension origin and requires the token", async () => {
+    const engine = new AgentEngine({
+      catalog: { lookup: async () => [], operations: () => [] } as unknown as PilotCatalog,
+      ocr: createNoOcrEngine(),
+    });
+    const served = await serveAgent({ port: 0, engine, log: () => {} });
+    const base = served.url;
+    try {
+      // Help page is public and names the extension folder.
+      const help = await fetch(`${base}/extension`);
+      assert.equal(help.status, 200);
+      const html = await help.text();
+      assert.match(html, /api-anything Browser Operator/);
+      assert.match(html, new RegExp(served.extensionPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").slice(-20)));
+      assert.equal(help.headers.get("x-frame-options"), "DENY");
+
+      // Pairing requires the exact extension origin.
+      const pairNoOrigin = await fetch(`${base}/api/pair`, { method: "POST", body: "{}" });
+      assert.equal(pairNoOrigin.status, 403);
+      const pairWrong = await fetch(`${base}/api/pair`, {
+        method: "POST",
+        headers: { origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        body: "{}",
+      });
+      assert.equal(pairWrong.status, 403);
+      const preflight = await fetch(`${base}/api/agent/plan`, {
+        method: "OPTIONS",
+        headers: { origin: EXTENSION_ORIGIN, "access-control-request-method": "POST" },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get("access-control-allow-origin"), EXTENSION_ORIGIN);
+      const pair = await fetch(`${base}/api/pair`, {
+        method: "POST",
+        headers: { origin: EXTENSION_ORIGIN, "content-type": "application/json" },
+        body: JSON.stringify({ client: "api-anything-browser-operator" }),
+      });
+      assert.equal(pair.status, 200);
+      assert.equal(pair.headers.get("access-control-allow-origin"), EXTENSION_ORIGIN);
+      const paired = (await pair.json()) as { ok: boolean; token: string; ocr: { available: boolean } };
+      assert.equal(paired.ok, true);
+      assert.ok(paired.token.length >= 24);
+      assert.equal(paired.ocr.available, false);
+
+      // Every /api/agent route requires the bearer token.
+      const noToken = await fetch(`${base}/api/agent/health`);
+      assert.equal(noToken.status, 401);
+      const wrongToken = await fetch(`${base}/api/agent/health`, { headers: { authorization: "Bearer nope" } });
+      assert.equal(wrongToken.status, 401);
+      const health = await fetch(`${base}/api/agent/health`, {
+        headers: { authorization: `Bearer ${paired.token}`, origin: EXTENSION_ORIGIN },
+      });
+      assert.equal(health.status, 200);
+      const healthJson = (await health.json()) as { ok: boolean; paired: boolean; extensionPath: string };
+      assert.equal(healthJson.ok, true);
+      assert.equal(healthJson.paired, true);
+      assert.equal(healthJson.extensionPath, served.extensionPath);
+
+      // A plan call works with the token.
+      const plan = await fetch(`${base}/api/agent/plan`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${paired.token}`,
+          origin: EXTENSION_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          task: "find me a fun vacation",
+          page: page({ url: "https://example.com/" }),
+          history: [],
+        }),
+      });
+      assert.equal(plan.status, 200);
+      const planned = (await plan.json()) as {
+        ok: boolean;
+        decision: { type: string; action?: { kind: string; url?: string } };
+      };
+      assert.equal(planned.ok, true);
+      assert.equal(planned.decision.type, "action");
+      assert.equal(planned.decision.action?.kind, "navigate");
+      assert.equal(planned.decision.action?.url, "https://www.google.com/search?q=fun%20vacation");
+
+      // Verify returns an explicit unavailable verdict instead of a silent pass.
+      const verify = await fetch(`${base}/api/agent/verify`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${paired.token}`,
+          origin: EXTENSION_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          screenshot: PNG_1X1,
+          viewport: { width: 1, height: 1, dpr: 1 },
+          candidate: { name: "Add to Cart", rect: RECT },
+        }),
+      });
+      assert.equal(verify.status, 200);
+      const verified = (await verify.json()) as { ok: boolean; verification: { verdict: string; summary: string } };
+      assert.equal(verified.ok, true);
+      assert.equal(verified.verification.verdict, "unavailable");
+      assert.match(verified.verification.summary, /accessibility check only/);
+
+      // Bad verify input is refused clearly.
+      const badVerify = await fetch(`${base}/api/agent/verify`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${paired.token}`,
+          origin: EXTENSION_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ screenshot: "data:image/jpeg;base64,AAAA", candidate: { name: "x", rect: RECT } }),
+      });
+      assert.equal(badVerify.status, 400);
+
+      // Stop accepts the token; bad plan input is refused.
+      const stop = await fetch(`${base}/api/agent/stop`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${paired.token}`,
+          origin: EXTENSION_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ reason: "test" }),
+      });
+      assert.equal(stop.status, 200);
+      const badPlan = await fetch(`${base}/api/agent/plan`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${paired.token}`,
+          origin: EXTENSION_ORIGIN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ task: "x", page: { url: "chrome://extensions" }, history: [] }),
+      });
+      assert.equal(badPlan.status, 400);
+    } finally {
+      await served.close();
+    }
+  });
+
+  test("server refuses a foreign Host header", async () => {
+    const served = await serveAgent({
+      port: 0,
+      engine: new AgentEngine({ ocr: createNoOcrEngine() }),
+      log: () => {},
+    });
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: served.port,
+            path: "/extension",
+            method: "GET",
+            headers: { host: "evil.example" },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(status, 403);
+    } finally {
+      await served.close();
+    }
+  });
+});

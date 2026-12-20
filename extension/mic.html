@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Allow microphone · api-anything Operator</title>
+  <link rel="stylesheet" href="mic.css">
+</head>
+<body>
+  <main class="mic-card">
+    <div class="mic-head">
+      <img src="icons/icon32.png" alt="" width="28" height="28">
+      <h1>Allow microphone</h1>
+    </div>
+    <p>api-anything needs microphone access so you can speak tasks to the Operator in Chrome. Audio is used only for speech recognition.</p>
+    <button id="allow-button" class="allow" type="button">Allow microphone</button>
+    <p id="mic-status" class="status" role="status" aria-live="polite">Click “Allow microphone”, then choose <strong>Allow</strong> in the Chrome prompt.</p>
+    <p class="hint">This window closes by itself after access is allowed. Listening then starts in the side panel.</p>
+  </main>
+  <script src="mic.js"></script>
+</body>
+</html>

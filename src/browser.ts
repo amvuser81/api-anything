@@ -163,8 +163,8 @@ async function launch(
 /**
  * The Chromium browsers api-anything can drive, in default order (Google Chrome first, then the
  * other Chromium builds people actually run). The list's paths are the standard install
- * locations; a portable install — or any browser outside the list — is named by path through
- * `API_ANYTHING_BROWSER`.
+ * locations, plus the matching names under `~/.local/bin` on Linux; a portable install — or any
+ * browser outside the list — is named by path through `API_ANYTHING_BROWSER`.
  */
 const BROWSERS: { name: string; aliases: string[]; candidates: string[] }[] = [
   {
@@ -227,6 +227,11 @@ const WIN_PATHS: Record<string, { dir: string; bin: string }[]> = {
 
 /** One browser's installed executable (first that exists), or undefined. */
 function browserBin(e: (typeof BROWSERS)[number]): string | undefined {
+  const homeDir = process.env.HOME;
+  const userCandidates =
+    process.platform !== "win32" && homeDir
+      ? e.candidates.filter((p) => p.startsWith("/usr/bin/")).map((p) => join(homeDir, ".local/bin", basename(p)))
+      : [];
   const candidates =
     process.platform === "win32"
       ? (WIN_PATHS[e.name] ?? []).flatMap(({ dir, bin }) =>
@@ -234,7 +239,7 @@ function browserBin(e: (typeof BROWSERS)[number]): string | undefined {
             .filter((d): d is string => !!d)
             .map((root) => join(root, dir, bin)),
         )
-      : e.candidates;
+      : [...e.candidates, ...userCandidates];
   return candidates.find((p) => existsSync(p));
 }
 

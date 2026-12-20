@@ -9,7 +9,7 @@
  * the health check, no browser origin unless listed (a page the user visits cannot call it), and,
  * bound to loopback, no Host but the loopback names (DNS rebinding).
  */
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, linkSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer as httpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -18,6 +18,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { idleWork } from "./background.js";
+import { bearerAuth, HttpError, loopbackGuard, requestHost, requestOrigin, sameToken } from "./http-guard.js";
 import { Jobs, Permits } from "./jobs.js";
 import {
   BUSY_RETRY_MS,
@@ -113,11 +114,7 @@ export function serveToken(): { token: string; file?: string } {
   return { token: read(), file };
 }
 
-/** Equal tokens, in time that depends on neither: both are hashed to one length first. */
-export function sameToken(given: string, token: string): boolean {
-  const h = (s: string) => createHash("sha256").update(s).digest();
-  return timingSafeEqual(h(given), h(token));
-}
+export { sameToken };
 
 /** A browser origin as a page sends it: scheme, host and port, nothing else. */
 export function originOf(text: string): string {
@@ -130,15 +127,6 @@ export function originOf(text: string): string {
   }
   if (u.origin === "null") throw new Error(`--cors ${text}: not an http(s) origin`);
   return u.origin;
-}
-
-class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
 }
 
 /**
@@ -548,10 +536,10 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
       stream = url.pathname === "/mcp" && req.method === "GET";
       if (stream) active--;
       req.socket.setTimeout(stream ? 0 : idleMs);
-      const hostHeader = (req.headers.host ?? "").toLowerCase();
+      const hostHeader = requestHost(req);
       if (allowedHosts.size && !allowedHosts.has(hostHeader))
         return fail(res, 403, `Host ${hostHeader || "(none)"} is not this server's`);
-      const origin = req.headers.origin;
+      const origin = requestOrigin(req);
       const corsHeaders: Record<string, string> = {};
       if (origin !== undefined) {
         if (!cors.has(origin))
@@ -575,10 +563,9 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
         if (req.method !== "GET") return fail(res, 405, "/v1/health takes GET");
         return send(res, 200, { ok: true, version: VERSION });
       }
-      const auth = req.headers.authorization ?? "";
-      const m = /^Bearer\s+(.+)$/i.exec(auth);
-      if (!m || !sameToken(m[1]!.trim(), token))
-        return fail(res, 401, m ? "wrong token" : "missing Authorization: Bearer <token>", {
+      const auth = bearerAuth(req, token);
+      if (auth !== "ok")
+        return fail(res, 401, auth === "wrong" ? "wrong token" : "missing Authorization: Bearer <token>", {
           "www-authenticate": "Bearer",
         });
       await route(req, res, url);
@@ -615,7 +602,7 @@ export async function serve(o: ServeOptions = {}): Promise<Served> {
   // Every bind keeps the check, loopback or not. docs/SERVE.md promises a page's other Host is refused
   // and that --public-url is what names a tunnel's; a set built only for a loopback bind left the check
   // off for exactly the deployment a rebinding page can reach.
-  allowedHosts = new Set([`${hostPart}:${port}`, `127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  allowedHosts = new Set(loopbackGuard(host, port).hosts);
   if (publicUrl) allowedHosts.add(publicUrl.host);
 
   let closed: Promise<void> | undefined;

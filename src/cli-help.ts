@@ -314,6 +314,37 @@ export const HELP: Readonly<Record<string, string>> = {
                   flags given, instead of serving
   --pin           with --print-config: the npx form pinned to this version (api-anything@<version>)
   --no-learn      hide learn_site`,
+  browser: `api-anything browser [--port 8790] [--no-open] [--headless] [--origin <city|airport>] [--extension]
+  Opens a local control panel for logic-based browser automation. Type or speak a request such as
+  "Book me 2 plane tickets to Miami Florida" or "Go to Priceline and book the cheapest flight from
+  here to Miami Florida on December 14th 2027". api-anything uses its installed site specs (and
+  pulls a shared spec when one exists) to pick the site's read operation; missing choices and
+  airline/result choices come back as multiple-choice questions. A site it has never seen gets a
+  small page guide saved once, reused on later visits. No AI model is called.
+  The pilot opens its own browser window. If the site needs a sign-in, sign in there and choose
+  "I have logged in". It never types passwords or card numbers. Every final purchase waits for an
+  explicit confirmation, and a final purchase click is sent at most once.
+  The red Emergency Stop button is always visible; saying or typing "stop" stops the same way.
+  Prints one JSON line once listening ({ok, url, address, port}); open url (the token is in its
+  fragment) or let the command open it for you. It binds to 127.0.0.1 only and requires the
+  per-run bearer token on every /api request.
+  --port        default 8790; 0 picks a free port
+  --no-open     print the control panel URL and do not open it in your desktop browser
+  --headless    run the automation browser without a visible window (sign-in prompts are then
+                hard to complete, so prefer the default visible window)
+  --origin      what "here" means in a flight request (for example SFO or San Francisco); without
+                it the pilot asks you once
+  --extension   run the Chrome-extension server instead of the standalone Pilot window. Load the
+                extension folder (printed as extensionPath, also shown at the help URL) once in
+                chrome://extensions with Developer mode and Load unpacked. Open any normal website
+                tab in your own Chrome and click the extension icon: the side panel has voice
+                input, a task box, questions and the Emergency Stop button, and the page shows a
+                visible highlight and status bar. The extension owns the active tab; every click
+                is checked against the accessibility tree, full-page OCR and a crop OCR of the
+                target, and a mismatch blocks the click. OCR uses Windows OCR on Windows; other
+                systems fall back to accessibility only with a visible notice. Never types
+                passwords or card numbers; asks before a cart write and before any final purchase,
+                and clicks a final button at most once.`,
   serve: `api-anything serve [--host 127.0.0.1] [--port 8787] [--allow-writes] [--sites a,b] [--no-learn] [--cors <origin>]... [--public-url <url>] [--max-concurrent 8] [--wait <duration>] [--print-config]
   Serves the MCP tools over HTTP, for clients that cannot start a process (n8n, Make, Zapier, Dify,
   Postman, a custom GPT, any HTTP client): MCP over Streamable HTTP at /mcp, JSON endpoints under /v1
@@ -413,6 +444,7 @@ export const usage = (version: string) =>
   api-anything heals [site] | revert <site> <op> | status [site]
   api-anything stats [--days n] [--card]
   api-anything mcp [--allow-writes] [--sites a,b] [--print-config]
+  api-anything browser [--port 8790] [--no-open] [--headless] [--origin <city|airport>] [--extension]
   api-anything serve [--host 127.0.0.1] [--port 8787] [--allow-writes] [--cors <origin>]
 
 api-anything <command> --help for details. Data lives in ~/.api-anything (API_ANYTHING_HOME overrides).`;

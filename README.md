@@ -325,6 +325,7 @@ requested on the [catalog homepage](https://api-anything-registry.forth-site.wor
 | [Client configs](docs/CLIENTS.md) · [GitHub Actions](docs/ACTIONS.md) · [Prompts to paste](docs/PROMPTS.md) | copy-paste MCP entries for Cursor, VS Code, Claude Desktop, Windsurf and Cline; a scheduled read in a workflow; three prompts that take an agent from a first call to a script |
 | [Reference](docs/REFERENCE.md) | the CLI and library, results, creating operations, repair, logging in, safety, sites, limits |
 | [HTTP server](docs/SERVE.md) · [Python](docs/PYTHON.md) | `api-anything serve`; the Python package |
+| [Browser pilot](docs/PILOT.md) | `api-anything browser --extension`: speak or type in your own Chrome side panel, watch visible automation, OCR + accessibility click checks, emergency stop; standalone pilot window also documented |
 | [Frameworks](docs/INTEGRATIONS.md) · [Agent hosts](docs/HOST.md) | MCP from agent frameworks; the call-only host API |
 | [Design](docs/DESIGN.md) · [Catalog](docs/REGISTRY.md) | the authoritative spec and its reasons; how the catalog promotes, stores and trusts |
 | [Benchmark](bench/README.md) · [Demos](docs/demos/README.md) | how every number here was measured; recorded runs with transcripts and tapes |

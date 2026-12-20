@@ -275,6 +275,10 @@ const OPTIONS = {
   wait: { type: "string" },
   days: { type: "string" },
   card: { type: "boolean" },
+  "no-open": { type: "boolean" },
+  headless: { type: "boolean" },
+  origin: { type: "string" },
+  extension: { type: "boolean" },
 } as const;
 
 /** What a command gets: the flags, the positionals after the command name, and the parsed --steps. */
@@ -2013,6 +2017,115 @@ async function cmdMcp({ v }: Parsed): Promise<number> {
   return -1; // keep serving
 }
 
+async function openInDesktop(url: string): Promise<void> {
+  try {
+    const { spawn } = await import("node:child_process");
+    const [cmd, args] =
+      process.platform === "darwin"
+        ? ["open", [url]]
+        : process.platform === "win32"
+          ? ["cmd", ["/c", "start", "", url]]
+          : ["xdg-open", [url]];
+    const child = spawn(cmd!, args!, { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // The printed URL still works.
+  }
+}
+
+async function cmdBrowser({ v }: Parsed): Promise<number> {
+  if (v.extension) {
+    const { AGENT_PORT, EXTENSION_ID, serveAgent } = await load(import("./agent-serve.js"));
+    const port = v.port === undefined ? AGENT_PORT : Number(v.port);
+    if (!Number.isInteger(port) || port < 0 || port > 65535)
+      throw new Fail(`--port ${v.port}: not a port`, "a number from 0 (any free port) to 65535");
+    let served: Awaited<ReturnType<typeof serveAgent>>;
+    try {
+      served = await serveAgent({ port });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EADDRINUSE")
+        throw new Fail(`port ${port} is already in use`, "pass --port 0 to pick a free port");
+      throw e;
+    }
+    out({
+      ok: true,
+      mode: "extension",
+      url: served.helpUrl,
+      address: served.url,
+      port: served.port,
+      extensionPath: served.extensionPath,
+      extensionId: EXTENSION_ID,
+    });
+    if (!v["no-open"]) await openInDesktop(served.helpUrl);
+    process.stderr.write(
+      `api-anything browser: extension server at ${served.url} — load the Chrome extension from ${served.extensionPath} (chrome://extensions, Developer mode, Load unpacked).\n`,
+    );
+    let stopping = false;
+    const stop = () => {
+      if (stopping) process.exit(130);
+      stopping = true;
+      void served.close().then(
+        () => process.exit(0),
+        () => process.exit(1),
+      );
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+    return -1; // keep serving
+  }
+  const { PILOT_PORT, servePilot } = await load(import("./pilot-serve.js"));
+  const port = v.port === undefined ? PILOT_PORT : Number(v.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535)
+    throw new Fail(`--port ${v.port}: not a port`, "a number from 0 (any free port) to 65535");
+  const origin = v.origin?.trim() || undefined;
+  let served: Awaited<ReturnType<typeof servePilot>>;
+  try {
+    served = await servePilot({
+      port,
+      ...(origin ? { origin } : {}),
+      ...(v.headless ? { headless: true } : {}),
+    });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EADDRINUSE")
+      throw new Fail(`port ${port} is already in use`, "pass --port 0 to pick a free port");
+    throw e;
+  }
+  out({ ok: true, url: served.panelUrl, address: served.url, port: served.port });
+  if (!v["no-open"]) {
+    // Detached opener: a missing xdg-open or a headless machine never blocks the panel.
+    try {
+      const { spawn } = await import("node:child_process");
+      const [cmd, args] =
+        process.platform === "darwin"
+          ? ["open", [served.panelUrl]]
+          : process.platform === "win32"
+            ? ["cmd", ["/c", "start", "", served.panelUrl]]
+            : ["xdg-open", [served.panelUrl]];
+      const child = spawn(cmd!, args!, { detached: true, stdio: "ignore" });
+      child.on("error", () => {});
+      child.unref();
+    } catch {
+      // The printed URL still works.
+    }
+  }
+  process.stderr.write(
+    `api-anything browser: control panel at ${served.panelUrl} — use the red Emergency Stop button or say "stop".\n`,
+  );
+  let stopping = false;
+  const stop = () => {
+    if (stopping) process.exit(130);
+    stopping = true;
+    void served.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    );
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  return -1; // keep serving
+}
+
 async function cmdServe({ v }: Parsed): Promise<number> {
   const { DEFAULT_PORT, guardProcess, isLoopback, MAX_CONCURRENT, originOf, serve, serveToken } = await load(
     import("./serve.js"),
@@ -2208,6 +2321,7 @@ const COMMANDS: Record<string, { run: (p: Parsed) => number | Promise<number>; f
   pull: { run: cmdPull, flags: [] },
   publish: { run: cmdPublish, flags: ["yes", "strict-scan"] },
   mcp: { run: cmdMcp, flags: ["allow-writes", "sites", "wait", "print-config", "no-learn", "pin"] },
+  browser: { run: cmdBrowser, flags: ["port", "no-open", "headless", "origin", "extension"] },
   serve: {
     run: cmdServe,
     flags: [

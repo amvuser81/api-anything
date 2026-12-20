@@ -25,6 +25,7 @@
   "files": [
     "dist",
     "src",
+    "extension",
     "sites",
     "skills",
     "README.md",

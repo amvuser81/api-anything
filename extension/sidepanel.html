@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>api-anything Operator</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icons/icon32.png" alt="" width="24" height="24">
+      <div class="brand-text">
+        <h1>Operator</h1>
+        <span id="conn-pill" class="pill">Connecting…</span>
+      </div>
+    </div>
+    <button id="settings-toggle" class="icon-button" type="button" aria-label="Settings" title="Settings">⚙</button>
+  </header>
+
+  <section id="settings" class="card settings" hidden>
+    <span class="eyebrow">Connection</span>
+    <label class="field-label" for="server-input">Server address</label>
+    <input id="server-input" type="text" spellcheck="false" placeholder="http://127.0.0.1:8790">
+    <div class="row">
+      <button id="save-server-button" type="button">Save &amp; connect</button>
+      <button id="reconnect-button" type="button">Retry pairing</button>
+    </div>
+    <p id="settings-note" class="muted small"></p>
+    <label class="check-row"><input id="mute-toggle" type="checkbox"> Mute spoken replies</label>
+    <span class="eyebrow" style="margin-top:10px">OCR check</span>
+    <p id="ocr-status-line" class="muted small">Checking…</p>
+  </section>
+
+  <main>
+    <section class="card status-card">
+      <div class="row between">
+        <span id="status-badge" class="badge">IDLE</span>
+        <button id="voice-toggle" class="mic" type="button" aria-pressed="false">🎤 Speak</button>
+      </div>
+      <p id="status-text" class="status-text">Say or type a task. I will work in the current Chrome tab.</p>
+      <p id="task-text" class="muted small" hidden></p>
+      <p id="voice-status" class="muted small" aria-live="polite"></p>
+    </section>
+
+    <section class="card task-card">
+      <label class="eyebrow" for="task-input">What should I do?</label>
+      <textarea id="task-input" rows="2" placeholder="Find size 14 socks and add them to my Amazon cart"></textarea>
+      <div class="chips">
+        <button type="button" class="chip" data-example="Find size 14 socks and add them to my Amazon cart">size 14 socks → cart</button>
+        <button type="button" class="chip" data-example="Go to Facebook and find the cheapest 3060 PC within 100 miles">cheapest 3060 PC near me</button>
+        <button type="button" class="chip" data-example="Find me a fun vacation">fun vacation</button>
+      </div>
+      <div class="row">
+        <button id="start-button" class="primary" type="button">Start</button>
+        <button id="stop-top" class="ghost-danger" type="button">Stop</button>
+      </div>
+    </section>
+
+    <section id="question-card" class="card question" hidden>
+      <span class="eyebrow" id="question-kind">QUESTION</span>
+      <p id="question-prompt" class="question-prompt"></p>
+      <div id="question-options" class="options"></div>
+      <p id="question-hint" class="muted small">Answer with the buttons or say your choice.</p>
+    </section>
+
+    <section id="result-card" class="card result" hidden>
+      <span class="eyebrow">Result</span>
+      <p id="result-summary"></p>
+    </section>
+
+    <section class="card log-card">
+      <div class="row between">
+        <span class="eyebrow">Activity</span>
+        <span id="ocr-pill" class="mini-pill">OCR …</span>
+      </div>
+      <ol id="events" class="events" aria-live="polite"></ol>
+    </section>
+  </main>
+
+  <div class="stop-bar">
+    <button id="stop-button" class="stop" type="button" aria-label="Emergency stop automation">■ EMERGENCY STOP</button>
+  </div>
+  <script src="sidepanel.js"></script>
+</body>
+</html>
