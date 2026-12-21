@@ -66,12 +66,40 @@ details are in the side panel's **⚙ Settings**, which also lets you change the
    once per site and query, and opens the item it picks directly in the tab: the best match for
    the task, lowest price first. It opens the site's results URL instead when the operation
    returns no usable item (a title and a link on the site), the call fails or takes more than
-   20 seconds, the task sets a distance limit, or the site has no such operation. With no
-   named site, or when the site has no usable control, it uses Google search. Site-restricted
-   Google queries (`site:domain …`) are the fallback when a named site does not open directly.
+   20 seconds, the task sets a distance limit, or the site has no such operation. A failed or
+   empty answer is remembered for 60 seconds and then tried again. With no named site, or when
+   the site has no usable control, it uses Google search. Site-restricted Google queries
+   (`site:domain …`) are the fallback when a named site does not open directly. A bare site name
+   at the start of a task (`youtube cookie`, `ebay cars`, `amazon cheapest diesel heater`)
+   counts as the site for every catalog site except those whose name is an ordinary word (trip,
+   steam, apple, target, booking, archive, kiwi, lever, greenhouse, commons, crates, workday,
+   bing, guardian, meetup), which their spec flags `genericName`: "trip to paris" and "steam
+   iron under $30" stay web searches, while "go to trip.com" or any domain still resolves the
+   site. A plain `{site} {query}` task stops on the site's results page: `youtube cookie` shows
+   YouTube results for cookies and `ebay cars` shows eBay results for cars, even when the tab is
+   on a matching video page or a Google result for the site. `search <site> for <query>` names
+   the site too. A command makes the task open one item or video: `find` or `search` verbs, `buy`
+   or cart, a price, size or distance limit, or a `play`/`watch` command at the end of the task
+   (`youtube cookie play`, `youtube horses play`, "go to youtube and search for cars then play me
+   a video") or before the query (`play youtube cookie`, `youtube play cookie`, "go to youtube
+   and play cars", "play horses on youtube"). `play` inside a word (`playstation`, `replay`) is
+   never a command, and without a named site (`cats play`) it stays a query. When the
+   api-anything answer has an id but no link (YouTube's `search` returns video ids), the server
+   fills the site's single-id read trigger (YouTube's `watch?v={videoId}`) and opens that watch
+   URL directly; YouTube autoplays on its watch page, and the result card says `Playing “…”`.
 3. The page snapshot is compared against the task: search fields are filled, result lists are
    ranked (cheapest, distance limit, query relevance, sponsored results last), product pages select
-   the requested size, and informational searches ask which result to open.
+   the requested size, and informational searches ask which result to open. On a results page,
+   matching item or video links on the same host are kept with priced cards: navigation, channel
+   and profile links are skipped, item links come first, prices are compared only when most
+   candidates show one, and a title that does not contain the typed words (a typo) falls back to
+   the first item link in page order. On a results page reached by the site's own search URLs the
+   agent never refills the search form or runs the Google `site:` fallback; with no usable link
+   it stops and leaves the page open. A page reached by the direct jump counts as the item page
+   on any URL path, so the agent never searches away from it and reports the pick's price. When a
+   task starts or continues on a page of the named site that does not answer its query (for
+   example a YouTube watch page for another video), the planner opens the pick directly or goes
+   to the site's results URL for the query instead of stopping on that page.
 4. Before every click, the extension scrolls the target into view, takes a screenshot and sends it to `POST /api/agent/verify`.
    The server crops the target and checks it with **two OCR passes** (full page and cropped target)
    plus the element's **accessibility name**:
@@ -106,11 +134,18 @@ details are in the side panel's **⚙ Settings**, which also lets you change the
 
 ### Limits
 
-- The direct jump to an item needs a site spec with a read-only search operation that returns
-  item links. Amazon's bundled `search` operation does; eBay has no spec bundled or in the
-  registry, and Facebook's shared spec covers only the Ad Library (not Marketplace), so those
-  tasks use the site's own search page. The call runs in api-anything's own session, not your
-  Chrome tab, so results that depend on your login or location can differ.
+- The direct jump to an item needs a site spec with a read-only search operation. Amazon's
+  bundled `search` operation returns item links; YouTube's returns video ids, which the planner
+  turns into a watch URL with the bundled `getVideo` trigger. A bundled `ebay` spec supplies the
+  search trigger URL (`https://www.ebay.com/sch/i.html?_nkw={q}`). eBay answers automated requests
+  from this machine with HTTP 403, so the first `ebay find …` task waits while the api-anything
+  call fails (about 15 seconds) and then opens the results URL in Chrome, where the planner
+  opens the best matching item, and `ebay cars` skips the call and opens the results URL at once.
+  Facebook's shared spec covers only the Ad Library (not Marketplace), so those tasks use the
+  site's own search page. The planner does not press the video's play button and cannot confirm
+  playback; it relies on the watch page's own autoplay and reports `Playing “…”` for the video
+  page it opened. The call runs in api-anything's own session, not your Chrome tab, so results
+  that depend on your login or location can differ.
 - The planner uses generic page heuristics. Very custom widgets, unusual result cards,
   multi-step booking flows, or sites that hide prices behind region dialogs may need you to
   finish in the visible tab.

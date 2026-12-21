@@ -1,0 +1,62 @@
+{
+  "name": "ebay",
+  "displayName": "eBay",
+  "baseUrl": "https://www.ebay.com",
+  "description": "eBay marketplace search results",
+  "operations": [
+    {
+      "name": "search",
+      "description": "Search eBay listings",
+      "request": {
+        "method": "GET",
+        "url": "https://www.ebay.com/sch/i.html?_nkw=%7Bq%7D",
+        "headers": {
+          "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+          "accept-language": "en-US,en;q=0.9",
+          "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
+        }
+      },
+      "slots": [
+        {
+          "param": "q",
+          "at": [
+            "query:_nkw"
+          ]
+        }
+      ],
+      "volatile": [],
+      "trigger": {
+        "url": "https://www.ebay.com/sch/i.html?_nkw={q}"
+      },
+      "match": {
+        "method": "GET",
+        "host": "www.ebay.com",
+        "path": "/sch/i.html"
+      },
+      "response": {
+        "format": "html",
+        "contentType": "text/html; charset=utf-8",
+        "html": {
+          "items": "li.s-card, li.s-item",
+          "fields": {
+            "title": ".s-card__title, .s-item__title",
+            "price": ".s-card__price, .s-item__price",
+            "url": "a[href*=\"/itm/\"]@href"
+          }
+        }
+      },
+      "params": [
+        {
+          "name": "q",
+          "type": "string",
+          "required": true,
+          "description": "Search keywords",
+          "example": "chevy tahoe"
+        }
+      ],
+      "readOnly": true,
+      "minTier": 1,
+      "learnedLoggedIn": false
+    }
+  ]
+}

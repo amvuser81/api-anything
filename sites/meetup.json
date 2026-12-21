@@ -2,6 +2,7 @@
   "name": "meetup",
   "displayName": "Meetup",
   "baseUrl": "https://www.meetup.com",
+  "genericName": true,
   "description": "Public event discovery and advertised schedules from signed-out Meetup pages.",
   "operations": [
     {

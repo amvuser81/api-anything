@@ -376,6 +376,12 @@ export const SiteSchema = z.object({
    */
   aliases: z.array(z.string()).optional(),
   /**
+   * The site name is also an ordinary word ("trip", "steam", "apple"): a bare leading word in a
+   * task ("trip to paris", "steam iron") stays a web query. The pilot leaves such names out of
+   * the bare site names; a domain ("trip.com") or "go to trip" still resolves the site.
+   */
+  genericName: z.literal(true).optional(),
+  /**
    * The site's request budget, over the default pacing: a longer gap between sends, and a cap on
    * requests an hour. A call that would exceed it answers `rate` without sending. API_ANYTHING_PACE overrides it.
    */

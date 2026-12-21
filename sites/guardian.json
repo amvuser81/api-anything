@@ -2,6 +2,7 @@
   "name": "guardian",
   "displayName": "The Guardian",
   "baseUrl": "https://www.theguardian.com",
+  "genericName": true,
   "description": "Read Guardian news fronts, articles and topic pages.",
   "operations": [
     {

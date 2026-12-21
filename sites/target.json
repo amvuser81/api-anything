@@ -2,6 +2,7 @@
   "name": "target",
   "displayName": "Target US",
   "baseUrl": "https://www.target.com",
+  "genericName": true,
   "description": "Public Target US product details by TCIN.",
   "operations": [
     {

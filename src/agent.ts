@@ -95,6 +95,8 @@ export interface AgentTask {
   wantsCheckout?: boolean;
   informational?: boolean;
   shoppingIntent?: boolean;
+  /** A play/watch command ("youtube cookie play"): open the matching video and play it. */
+  play?: boolean;
 }
 
 export interface AgentHistoryEntry {
@@ -290,7 +292,12 @@ function hasToken(haystack: string, token: string): boolean {
     if (token.length >= 4) return haystack.includes(token);
     return new RegExp(`(?:^|\\D)${escapeRe(token)}(?:\\D|$)`).test(haystack);
   }
-  return new RegExp(`(?:^|[^a-z0-9])${escapeRe(token)}s?(?:[^a-z0-9]|$)`, "i").test(haystack);
+  // A plural query matches a singular title too ("horses" finds "Horse Riding"): drop a final
+  // "s" (horses -> horse, cookies -> cookie) or a real "es" ending (watches -> watch, boxes -> box).
+  const forms = new Set<string>([token, `${token}s`]);
+  if (token.length >= 4 && token.endsWith("s") && !token.endsWith("ss")) forms.add(token.slice(0, -1));
+  if (/(?:ches|shes|xes|zes|sses)$/.test(token) && token.length >= 5) forms.add(token.slice(0, -2));
+  return [...forms].some((form) => new RegExp(`(?:^|[^a-z0-9])${escapeRe(form)}(?:[^a-z0-9]|$)`, "i").test(haystack));
 }
 
 export function tokenScore(tokens: string[], text: string): number {
@@ -300,6 +307,31 @@ export function tokenScore(tokens: string[], text: string): number {
   let hit = 0;
   for (const token of tokens) if (hasToken(hay, token)) hit++;
   return hit / tokens.length;
+}
+
+/**
+ * Whether a task asks for one item or video (find, play, buy, cart, or a price, size, budget or
+ * distance limit) rather than only the site's own results page. A plain "{site} {query}" search
+ * ("youtube cookie", "ebay cars") stops on the results page.
+ */
+export function taskWantsPick(task: AgentTask): boolean {
+  return Boolean(
+    task.play ||
+      task.action === "find" ||
+      task.action === "add_to_cart" ||
+      task.action === "buy" ||
+      task.shoppingIntent ||
+      task.cheapest ||
+      task.maxPrice !== undefined ||
+      task.size ||
+      task.withinMiles !== undefined,
+  );
+}
+
+/** Whether a page's title or text carries the task's query words (or the task has no query). */
+export function taskMatchesPage(page: Pick<AgentPage, "title" | "text">, task: Pick<AgentTask, "query">): boolean {
+  const tokens = queryTokens(task.query);
+  return tokens.length === 0 || tokenScore(tokens, `${page.title ?? ""} ${(page.text ?? "").slice(0, 4000)}`) >= 0.5;
 }
 
 function shortHash(value: string): string {
@@ -417,6 +449,7 @@ function stripSitePhrase(text: string, siteNames?: string[]): { site?: string; s
     /\b(?:go to|open|visit|navigate to)\s+(?:my\s+)?([a-z][a-z0-9-]{1,30})\b/i,
     /\b(?:to|in|into)\s+my\s+([a-z][a-z0-9-]{1,30})\s+(?:account|cart|bag|basket|wishlist|list)\b/i,
     /\b(?:on|at|using|via|through)\s+(?:my\s+)?([a-z][a-z0-9-]{2,30})(?=\s*$|[,.;]|\s+(?:and|to|for|with|now)\b)/i,
+    /\bsearch\s+([a-z][a-z0-9-]{1,30})\s+for\b/i,
   ];
   for (const pattern of patterns) {
     const hit = pattern.exec(rest);
@@ -430,17 +463,36 @@ function stripSitePhrase(text: string, siteNames?: string[]): { site?: string; s
     rest = `${rest.slice(0, hit.index)} ${rest.slice(hit.index + hit[0].length)} `.replace(/\s+/g, " ");
     return { site: candidate, rest: cleanText(rest) };
   }
-  // "amazon cheapest diesel heater": a leading word that names an api-anything site, then the query.
+  // "amazon diesel heater", "youtube cookie", "ebay cars": a leading word that names an
+  // api-anything site, then the search words or command. Ordinary-word site names ("trip",
+  // "steam", "apple", "target") are left out of the site names by the catalog, so "trip to
+  // paris" and "steam iron" stay web queries.
   const compact = (value: string) => normalizeLabel(value).replace(/ /g, "");
   const known = new Set((siteNames ?? []).map(compact).filter(Boolean));
-  const lead = /^([a-z][a-z0-9-]{1,30})[\s,:]+(\S[\s\S]*)$/i.exec(cleanText(rest));
+  // A leading play/watch verb ("play youtube cookie") is a command, not part of the site name.
+  const lead = /^(?:(?:please\s+)?(?:play|watch)\s+)?([a-z][a-z0-9-]{1,30})[\s,:]+(\S[\s\S]*)$/i.exec(cleanText(rest));
   if (lead && known.has(compact(lead[1]!)) && !SITE_STOP_WORDS.has(lead[1]!.toLowerCase())) {
     return { site: lead[1]!.toLowerCase(), rest: cleanText(lead[2]) };
   }
   return { rest: cleanText(rest) };
 }
 
-function cleanQuery(raw: string): string {
+// A play/watch command: at the end ("youtube cookie play", "cars then play me a video") or
+// before the query ("play youtube cookie", "youtube play cookie", "go to youtube and play cars").
+// Words after a trailing command ("me", "a", "video", "song", ...) are filler. A content word
+// joined to "play" ("playstation", "replay") is never a command.
+const PLAY_COMMAND_SOURCE =
+  "(?:play|watch)(?:\\s+(?:me|us|it|this|that|one|something|a|an|the|some|for\\s+me|now|please|first|top|video|videos|song|songs|music|movie|movies|clip|clips))*";
+const PLAY_COMMAND_RE = new RegExp(`\\b${PLAY_COMMAND_SOURCE}\\s*(?:$|[,.!?])`, "i");
+const PLAY_COMMAND_G = new RegExp(`\\b${PLAY_COMMAND_SOURCE}\\s*(?:$|[,.!?])`, "gi");
+// A leading command keeps "video" as content ("play video games" searches "video games").
+const PLAY_LEAD_SOURCE =
+  "(?:play|watch)(?:\\s+(?:me|us|it|this|that|one|something|a|an|the|some|for\\s+me|now|please|first|top))*";
+const PLAY_LEAD_ANY_RE = /^(?:please\s+)?(?:play|watch)(?:\s+|$)/i;
+const PLAY_LEAD_RE = new RegExp(`^(?:(?:and|then|please)\\s+)*${PLAY_LEAD_SOURCE}\\s+`, "i");
+const LEAD_PLAY_G = new RegExp(`^\\s*(?:(?:and|then|please)\\s+)*${PLAY_LEAD_SOURCE}\\s+`, "i");
+
+function cleanQuery(raw: string, play = false): string {
   let q = ` ${cleanText(raw)} `;
   const remove = (re: RegExp) => {
     q = q.replace(re, " ");
@@ -452,6 +504,11 @@ function cleanQuery(raw: string): string {
   remove(/\b(?:take\s+)?(?:all\s+the\s+way\s+)?to\s+checkout\b/gi);
   remove(/\b(?:near\s+me|nearby|in\s+my\s+area)\b/gi);
   remove(/\b(?:and\s+)?(?:go\s+to|open|visit)\s+[a-z0-9.-]+\b/gi);
+  // Play words are stripped only when the task names a site: "cats play" is an ordinary query.
+  if (play) {
+    remove(PLAY_COMMAND_G);
+    q = q.replace(LEAD_PLAY_G, " ");
+  }
   q = cleanText(q)
     .replace(/^(?:(?:the|a|an|me|some|any|please|and|then)\s+)+/i, "")
     .replace(/(?:\s+(?:the|a|an|me|please|and|then))+\s*$/i, "")
@@ -501,17 +558,22 @@ export function parseAgentTask(text: string, opts: { now?: Date; siteNames?: str
     original,
   );
   const openVerb = /^(?:please\s+)?(?:go\s+to|open|visit|navigate\s+to)\b/i.test(original);
+  const hasSite = Boolean(siteInfo.site || siteInfo.siteUrl);
+  // A play/watch command counts only in a task that names a site ("youtube cookie play",
+  // "go to youtube and play cars", "play horses on youtube"); "cats play" stays a query.
+  const play =
+    hasSite && (PLAY_COMMAND_RE.test(original) || PLAY_LEAD_ANY_RE.test(original) || PLAY_LEAD_RE.test(rest));
 
   let action: AgentTaskAction = "search";
   if (addToCart) action = "add_to_cart";
   else if (buyVerb) action = "buy";
-  else if (findVerb) action = "find";
+  else if (findVerb || play) action = "find";
   else if (openVerb) action = "open";
-  else if (siteInfo.site || siteInfo.siteUrl) action = "search";
+  else if (hasSite) action = "search";
 
-  let query = cleanQuery(rest);
+  let query = cleanQuery(rest, play);
   if (action === "buy" || action === "add_to_cart") {
-    query = cleanQuery(rest.replace(/\b(?:buy|purchase|order|reserve)\b/gi, " ").replace(/\bbook\b/gi, " "));
+    query = cleanQuery(rest.replace(/\b(?:buy|purchase|order|reserve)\b/gi, " ").replace(/\bbook\b/gi, " "), play);
   }
   // "add <item> to my cart": the item follows the verb, not the site phrase.
   if (!query && action === "add_to_cart") {
@@ -519,11 +581,11 @@ export function parseAgentTask(text: string, opts: { now?: Date; siteNames?: str
       `\\b(?:add|put)\\s+(.+?)\\s+(?:to|into|in)\\s+(?:my\\s+)?(?:[a-z0-9-]+\\s+){0,2}${cartTarget}\\b`,
       "i",
     ).exec(rest);
-    if (itemAfterAdd?.[1]) query = cleanQuery(itemAfterAdd[1]);
+    if (itemAfterAdd?.[1]) query = cleanQuery(itemAfterAdd[1], play);
   }
   // Remove the site phrase itself if a pattern did not cover the whole clause.
-  if (!query) query = cleanQuery(original.replace(/\b(?:add|put)\b[\s\S]*$/i, " "));
-  if (!query) query = cleanQuery(original);
+  if (!query) query = cleanQuery(original.replace(/\b(?:add|put)\b[\s\S]*$/i, " "), play);
+  if (!query) query = cleanQuery(original, play);
   const rawQuery = query;
 
   const shoppingIntent = Boolean(
@@ -561,6 +623,7 @@ export function parseAgentTask(text: string, opts: { now?: Date; siteNames?: str
     ...(wantsCheckout ? { wantsCheckout: true } : {}),
     ...(informational ? { informational: true } : {}),
     ...(shoppingIntent ? { shoppingIntent: true } : {}),
+    ...(play ? { play: true } : {}),
   };
 }
 
@@ -763,6 +826,64 @@ function itemFromElement(el: AgentElement, pageHost: string): AgentItem | undefi
   };
 }
 
+/** A result link on a results page that shows no prices (for example a video search). */
+function linkItemFromElement(el: AgentElement, pageHost: string): AgentItem | undefined {
+  if (el.role !== "link" || !el.href) return undefined;
+  const rawHref = unwrapRedirectUrl(el.href, pageHost);
+  if (!/^https?:\/\//i.test(rawHref)) return undefined;
+  // Unpriced links stay on the site: links to other hosts on a results page are ads or boilerplate.
+  if (!hostMatches(hostOf(rawHref), pageHost)) return undefined;
+  const title = cleanText(el.name || el.context || "").slice(0, 180);
+  if (!title) return undefined;
+  const context = cleanText(el.context ?? "");
+  return {
+    ...(el.id ? { elementId: el.id } : {}),
+    title,
+    text: context || title,
+    href: rawHref,
+  };
+}
+
+/** Whether the URL is a search or browse results route. */
+function isListingRoute(url: string): boolean {
+  let path = "";
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    // keep empty
+  }
+  return (
+    /(?:^|\/)(?:s|sch|search|results|browse|category|catalog|collections?|shop|store)(?:\/|$)/i.test(path) ||
+    /[?&](?:k|q|query|search|search_query|keywords?|_nkw)=/i.test(url)
+  );
+}
+
+const SEARCH_PARAM_KEYS = new Set([
+  "q",
+  "query",
+  "k",
+  "keyword",
+  "keywords",
+  "search",
+  "search_query",
+  "searchquery",
+  "term",
+  "_nkw",
+  "s",
+]);
+
+/** The typed query a results page URL carries (`?k=`, `?search_query=`, `?_nkw=`), if any. */
+function resultsQuery(url: string): string | undefined {
+  try {
+    for (const [key, value] of new URL(url).searchParams) {
+      if (SEARCH_PARAM_KEYS.has(key.toLowerCase()) && value.trim()) return value.trim();
+    }
+  } catch {
+    // not a URL
+  }
+  return undefined;
+}
+
 export function isRootHref(href: string | undefined): boolean {
   if (!href) return false;
   try {
@@ -773,7 +894,31 @@ export function isRootHref(href: string | undefined): boolean {
   }
 }
 
-function candidatesOf(page: AgentPage): AgentItem[] {
+// Site navigation, channel, profile and feed links on a results page; they are never a result.
+const NAV_LINK_RE =
+  /(?:^|\/)(?:@[^/]+|channel|channels|user|users|c|feed|results|search|about|account|premium|shorts|playlist|playlists|upload)(?:\/|$)/i;
+
+function isNavLikeHref(href: string): boolean {
+  let path = "";
+  try {
+    path = new URL(href).pathname;
+  } catch {
+    // keep empty path
+  }
+  return NAV_LINK_RE.test(path);
+}
+
+/** A link that points at one item or video (a detail path or an id parameter), not a category. */
+function isContentHref(href: string): boolean {
+  try {
+    const u = new URL(href);
+    return DETAIL_PATH_RE.test(u.pathname) || /[?&](?:v|id|asin)=/i.test(u.search);
+  } catch {
+    return false;
+  }
+}
+
+function candidatesOf(page: AgentPage, includeUnpricedLinks = false): AgentItem[] {
   const out: AgentItem[] = [];
   const seen = new Set<string>();
   const add = (item: AgentItem | undefined) => {
@@ -801,7 +946,12 @@ function candidatesOf(page: AgentPage): AgentItem[] {
     if (el.role !== "link" && el.role !== "button" && el.role !== "option") continue;
     // A cart or purchase button is an action on a card, never a result to open.
     if (isCartActionName(el.name) || isBuyNowName(el.name) || isFinalActionName(el.name)) continue;
-    add(itemFromElement(el, pageHost));
+    const priced = itemFromElement(el, pageHost);
+    if (priced) add(priced);
+    else if (includeUnpricedLinks) {
+      const link = linkItemFromElement(el, pageHost);
+      if (link?.href && !isNavLikeHref(link.href)) add(link);
+    }
   }
   return out;
 }
@@ -818,12 +968,24 @@ function relevantItems(page: AgentPage, task: AgentTask, history: AgentHistoryEn
     }
   }
   const current = normalizeUrl(page.url);
-  let cands = candidatesOf(page)
+  const listing = isListingRoute(page.url);
+  const pageHost = hostOf(page.url);
+  // On a results page, keep priced cards and unpriced result links together, on the page host
+  // only: a title with "$" in it, or an off-host ad card, must not hide the site's own results.
+  const raw = listing
+    ? candidatesOf(page, true).filter((item) => !item.href || hostMatches(hostOf(item.href), pageHost))
+    : candidatesOf(page);
+  let cands = raw
     .map((item) => ({
       item,
       relevance: tokens.length ? tokenScore(tokens, `${item.title} ${item.text}`) : 0.5,
     }))
     .filter(({ relevance }) => relevance >= 0.5 || tokens.length === 0);
+  if (cands.length === 0 && listing && tokens.length > 0) {
+    // Titles that do not contain the typed words (a typo such as "icecream") still leave the
+    // site's own result links: open the first content link instead of searching elsewhere.
+    cands = raw.filter((item) => Boolean(item.href) || Boolean(item.elementId)).map((item) => ({ item, relevance: 0 }));
+  }
 
   if (task.withinMiles !== undefined) {
     const withKnown = cands.filter(({ item }) => item.distanceMiles !== undefined);
@@ -853,12 +1015,18 @@ function relevantItems(page: AgentPage, task: AgentTask, history: AgentHistoryEn
     const text = `${item.title} ${item.text}`;
     return sizeCountMention(text, task.size) && !sizeLabelMatch(text, task.size);
   };
+  // Compare prices only when most candidates show one (a product listing); a single "$" in a
+  // video title must not reorder results that show no prices.
+  const withPrice = cands.filter(({ item }) => item.price !== undefined).length;
+  const comparePrices = !listing || withPrice * 2 > cands.length;
   const sortKey = (x: (typeof cands)[number]) => {
     const item = x.item;
-    const price = item.price ?? Number.POSITIVE_INFINITY;
+    const price = comparePrices ? (item.price ?? Number.POSITIVE_INFINITY) : 0;
     const sponsored = item.sponsored ? 1 : 0;
     const counted = countLike(item) ? 1 : 0;
-    return [sponsored, counted, -x.relevance, price];
+    // On a results page an item or video link comes before a category or profile page.
+    const content = listing && (!item.href || !isContentHref(item.href)) ? 1 : 0;
+    return [sponsored, counted, -x.relevance, content, price];
   };
   cands.sort((a, b) => {
     const ka = sortKey(a);
@@ -1189,7 +1357,7 @@ export function sizeCountMention(raw: string, size: string): boolean {
 }
 
 const DETAIL_PATH_RE =
-  /(?:^|\/)(?:dp|gp\/product|product|products|product-reviews|item|items|listing|listings|offer|offers|view|details?)(?:\/|$)/i;
+  /(?:^|\/)(?:dp|gp\/product|product|products|product-reviews|item|items|listing|listings|offer|offers|view|details?|watch|itm|ip)(?:\/|$)/i;
 
 /** A single product or listing page, not a search/browse results page. */
 export function isDetailPath(url: string): boolean {
@@ -1426,6 +1594,22 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
   const pageHost = hostOf(page.url);
   const onSearch = isSearchPage(page, searchUrlTemplate);
   const onSite = Boolean(resolved && onSitePage(page.url, resolved));
+  // A results page reached by the site's own search URLs; never refill or search it through Google.
+  const onSiteResults =
+    onSite &&
+    isListingRoute(page.url) &&
+    actions.some((a) => a.action === "navigate" && a.ok === true && (a.key ?? "").startsWith("site-search:"));
+  // A page reached by the api-anything pick is the item page, whatever its URL path.
+  const pickedPage =
+    onSite &&
+    actions.some(
+      (a) =>
+        a.action === "navigate" &&
+        a.ok === true &&
+        (a.key ?? "").startsWith("site-pick:") &&
+        Boolean(a.urlAfter) &&
+        normalizeUrl(a.urlAfter!) === normalizeUrl(page.url),
+    );
   const pickNavigate = (site: ResolvedSite, pick: SitePick, key: string): AgentDecision => {
     const price = pick.price !== undefined ? ` · ${formatPrice(pick.price, pick.currency)}` : "";
     return {
@@ -1434,6 +1618,52 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
       say: `Opening ${pick.title}${pick.price !== undefined ? `, ${formatPrice(pick.price, pick.currency)}` : ""}.`,
       note: `api-anything ${site.name}.${pick.op} found “${pick.title}”${price}. Opening it directly.`,
     };
+  };
+  const wantsSpecific = taskWantsPick(task);
+  // A pick is used only when the task asks for one item or video; a plain site search shows results.
+  const pick = resolved?.pick && wantsSpecific && task.query && task.action !== "open" ? resolved.pick : undefined;
+  // Whether this page already answers the task: the picked page, an item/video page that names
+  // the query (for a task that asks for one item or video), or a results page whose URL query is
+  // this task's query. A plain site search always goes to the site's own results page.
+  const onTaskPage = (() => {
+    if (pickedPage) return true;
+    if (isDetailPath(page.url)) return wantsSpecific && taskMatchesPage(page, task);
+    if (!isListingRoute(page.url)) return false;
+    if (task.action === "open" || !task.query) return true;
+    const searched = resultsQuery(page.url);
+    if (!searched) return false;
+    const tokens = queryTokens(task.query);
+    return tokens.length === 0 || tokenScore(tokens, searched) >= 0.5;
+  })();
+  // Open the picked item, or (when asked) the site's results URL for this query. Shared by steps
+  // 4b and 7b; undefined when both were already tried.
+  const openPickOrResults = (
+    site: ResolvedSite,
+    now: SitePick | undefined,
+    resultsIfTried: boolean,
+  ): AgentDecision | undefined => {
+    if (now && normalizeUrl(now.url) !== normalizeUrl(page.url)) {
+      const pickKey = `site-pick:${site.name}:${task.query}`;
+      if (!attempted(pickKey)) return pickNavigate(site, now, pickKey);
+    }
+    if (resultsIfTried && site.searchUrl) {
+      const navKey = `site-search:${site.name}:${task.query}`;
+      if (!attempted(navKey)) {
+        const siteName = site.title ?? site.name;
+        return {
+          type: "action",
+          action: {
+            kind: "navigate",
+            url: site.searchUrl,
+            key: navKey,
+            say: `Searching ${siteName} for ${task.query}.`,
+          },
+          say: `Searching ${siteName} for ${task.query}.`,
+          note: `The tab is on another page of ${siteName}; going to its results for “${task.query}”.`,
+        };
+      }
+    }
+    return undefined;
   };
   const siteTargetHosts = resolved ? [hostOf(resolved.baseUrl), ...resolved.hosts] : [];
   // Search-engine results that belong to the named site: step 5 opens one instead of the site home.
@@ -1511,7 +1741,6 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
   /* 4. First navigation: named site or Google. On a search-results page, step 5 picks a site result first when one is there. */
   if (resolved && !onSite && siteResults.length === 0) {
     // An item picked by the site's api-anything read operation opens directly, before any results page.
-    const pick = resolved.pick && task.query && task.action !== "open" ? resolved.pick : undefined;
     const pickKey = pick ? `site-pick:${resolved.name}:${task.query}` : "";
     if (pick && !attempted(pickKey)) return pickNavigate(resolved, pick, pickKey);
     const directSearch = resolved.searchUrl && task.query && task.action !== "open";
@@ -1558,6 +1787,14 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
       };
     }
     // Already sent a search and still not on a search page? Try the tab's current page below.
+  }
+
+  /* 4b. Already on the named site but on another page (a home page, a results page for another
+     query, an unrelated video/item, or any video/item page for a plain results search): open the
+     pick, or go straight to the results URL. */
+  if (resolved && onSite && task.query && task.action !== "open" && !pickedPage && !onTaskPage) {
+    const go = openPickOrResults(resolved, pick, true);
+    if (go) return go;
   }
 
   /* 5. Google/search results page */
@@ -1629,6 +1866,24 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     };
 
     if (siteScoped) {
+      // A plain site search ("youtube cookie") goes to the site's own results, not one search hit.
+      if (resolved && !wantsSpecific && resolved.searchUrl) {
+        const navKey = `site-search:${resolved.name}:${task.query}`;
+        if (!attempted(navKey)) {
+          const siteName = resolved.title ?? resolved.name;
+          return {
+            type: "action",
+            action: {
+              kind: "navigate",
+              url: resolved.searchUrl,
+              key: navKey,
+              say: `Searching ${siteName} for ${task.query}.`,
+            },
+            say: `Searching ${siteName} for ${task.query}.`,
+            note: `Opening ${siteName}'s own results for the search.`,
+          };
+        }
+      }
       const top = takeTop();
       if (top) {
         return {
@@ -1723,13 +1978,10 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     }
   }
 
-  /* 7b. api-anything pick on the site: a home or results page opens the picked item instead of searching again */
-  if (resolved?.pick && task.query && task.action !== "open" && onSite && !isDetailPath(page.url)) {
-    const pick = resolved.pick;
-    const pickKey = `site-pick:${resolved.name}:${task.query}`;
-    if (normalizeUrl(pick.url) !== normalizeUrl(page.url) && !attempted(pickKey)) {
-      return pickNavigate(resolved, pick, pickKey);
-    }
+  /* 7b. api-anything pick on the site: a results page opens the picked item instead of searching again */
+  if (resolved && pick && onSite && !pickedPage && !isDetailPath(page.url)) {
+    const go = openPickOrResults(resolved, pick, false);
+    if (go) return go;
   }
 
   /* 8. Product page */
@@ -1738,26 +1990,16 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     (el) => (el.role === "button" || el.role === "link") && visibleEnabled(el) && isBuyNowName(el.name),
   );
   const finalActions = findFinalActions(page, history);
-  const tokens = queryTokens(task.query);
-  const relevant =
-    tokens.length === 0 || tokenScore(tokens, `${page.title ?? ""} ${(page.text ?? "").slice(0, 4000)}`) >= 0.5;
+  const relevant = taskMatchesPage(page, task);
   const onOrderContext = /\b(?:checkout|payment|order|cart|bag|basket)\b/i.test(`${page.url} ${page.title ?? ""}`);
   // A results page can also show Add to Cart buttons in its cards. Treat it as a listing
   // (compare the candidates first) when the URL is a search/browse route with priced results.
   // Product pages keep query parameters such as "keywords=" in their URL, so detail paths
   // (including product-reviews) are never treated as listings.
-  const detailPage = isDetailPath(page.url);
-  let listingPath = "";
-  try {
-    listingPath = new URL(page.url).pathname;
-  } catch {
-    // keep empty
-  }
+  const detailPage = pickedPage || isDetailPath(page.url);
   const pricedCandidates = (page.items ?? []).filter((i) => i.price !== undefined && (i.href || i.elementId));
   const distinctItemLinks = new Set(pricedCandidates.map((i) => normalizeUrl(i.href ?? "")).filter(Boolean));
-  const listingRoute =
-    /(?:^|\/)(?:s|search|results|browse|category|catalog|collections?|shop|store)(?:\/|$)/i.test(listingPath) ||
-    /[?&](?:k|q|query|search|keywords?)=/i.test(page.url);
+  const listingRoute = isListingRoute(page.url);
   const looksLikeListing = !detailPage && listingRoute && pricedCandidates.length >= 1 && distinctItemLinks.size >= 1;
 
   if (
@@ -1774,18 +2016,18 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
         const say = `Size ${task.size} is not shown here. Going back to try another result.`;
         // Prefer opening the page that led here: browser back can skip it on single-page sites.
         const current = normalizeUrl(page.url);
-        const from = [...actions]
-          .reverse()
-          .find(
-            (a) =>
-              a.action === "navigate" &&
-              a.ok &&
-              a.url &&
-              a.urlAfter &&
-              normalizeUrl(a.urlAfter) === current &&
-              /^https?:\/\//i.test(a.url) &&
-              normalizeUrl(a.url) !== current,
-          );
+        const from = [...actions].reverse().find(
+          (a) =>
+            a.action === "navigate" &&
+            a.ok &&
+            // The pick navigate points at the same item; going back must use the page before it.
+            !(a.key ?? "").startsWith("site-pick:") &&
+            a.url &&
+            a.urlAfter &&
+            normalizeUrl(a.urlAfter) === current &&
+            /^https?:\/\//i.test(a.url) &&
+            normalizeUrl(a.url) !== current,
+        );
         if (from?.url) {
           return {
             type: "action",
@@ -2034,6 +2276,15 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
   /* 11. Result list (search results / marketplace listings); never a detail page's related items */
   const items = detailPage ? [] : relevantItems(page, task, history);
   if (items.length > 0) {
+    // A plain site search ("youtube cookie", "ebay cars") stops on the site's own results page.
+    if (resolved && onSite && listingRoute && !wantsSpecific) {
+      const siteName = resolved.title ?? resolved.name;
+      return {
+        type: "done",
+        summary: `Showing ${siteName} results for “${task.query}”. The results page is open in Chrome.`,
+        say: `Here are the ${siteName} results for ${task.query}.`,
+      };
+    }
     const top = items[0]!;
     const price = top.price !== undefined ? formatPrice(top.price, top.currency) : "";
     if (top.href && /^https?:\/\//i.test(top.href)) {
@@ -2067,7 +2318,7 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
 
   /* 12. Site search form (not on a detail page: a find task reports the page in step 14 instead) */
   const searchField = findSearchField(page);
-  if (!detailPage && searchField && task.query && task.action !== "open") {
+  if (!detailPage && !onSiteResults && searchField && task.query && task.action !== "open") {
     const q = task.query;
     const here = shortHash(normalizeUrl(page.url));
     const fillKey = `fill-search:${pageHost}:${here}:${q}`;
@@ -2120,7 +2371,15 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     }
   }
 
-  /* 13. X-ray fallback through the search engine for a named site */
+  /* 13. X-ray fallback through the search engine for a named site (never from its own results page) */
+  if (onSiteResults && resolved && !detailPage) {
+    const name = resolved.title ?? resolved.name;
+    return {
+      type: "done",
+      summary: `I could not find a matching result on ${name}. The results page is open in Chrome for you to pick one.`,
+      say: `I could not find a matching result on ${name}. The results page is open for you.`,
+    };
+  }
   if (resolved && task.query && !detailPage && !actions.some((a) => a.key?.startsWith("xray:"))) {
     const q = cleanText(`site:${resolved.domain} ${task.query}`);
     const url = buildGoogleUrl(searchUrlTemplate, q);
@@ -2134,7 +2393,12 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
   }
 
   /* 14. A product/listing page reached for a find/search task: report the match */
-  const bestPrice = parsePriceAndCurrency(`${page.title ?? ""} ${(page.text ?? "").slice(0, 6000)}`);
+  // On a picked item page the price from the api-anything pick is the price that was chosen;
+  // the first amount in the page text can be an unrelated coupon or badge.
+  const pickedPrice = pickedPage && resolved?.pick?.price !== undefined ? resolved.pick : undefined;
+  const bestPrice = pickedPrice
+    ? { price: pickedPrice.price, currency: pickedPrice.currency }
+    : parsePriceAndCurrency(`${page.title ?? ""} ${(page.text ?? "").slice(0, 6000)}`);
   const distance = parseDistance((page.text ?? "").slice(0, 6000));
   let chosenResultOpened = false;
   for (let i = history.length - 1; i >= 0; i -= 1) {
@@ -2146,13 +2410,18 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     if (h.type === "action" && h.action !== "navigate" && h.action !== "wait" && h.action !== "scroll") break;
   }
   if (
-    (relevant || chosenResultOpened) &&
+    (relevant || chosenResultOpened || pickedPage) &&
     (task.action === "find" || task.action === "search" || task.action === "open")
   ) {
     // A tab title can start with a notification count such as "(7)"; it is not part of the page name.
     const shownTitle = cleanText(page.title ?? "").replace(/^\(\d+\+?\)\s*/, "");
+    const playing = Boolean(task.play) && relevant;
     const bits = [
-      shownTitle ? `Opened “${shownTitle}”` : "Opened the page",
+      shownTitle
+        ? `${playing ? "Playing" : "Opened"} “${shownTitle}”`
+        : playing
+          ? "Playing the video"
+          : "Opened the page",
       bestPrice.price !== undefined ? formatPrice(bestPrice.price, bestPrice.currency) : "",
       distance !== undefined ? `${distance} miles` : "",
     ].filter(Boolean);
@@ -2162,10 +2431,13 @@ export function planAgentStep(input: AgentPlanInput): AgentDecision {
     } else if (task.withinMiles !== undefined && distance !== undefined && distance > task.withinMiles) {
       note = ` This is farther than ${task.withinMiles} miles.`;
     }
+    const priceText = bestPrice.price !== undefined ? ` for ${formatPrice(bestPrice.price, bestPrice.currency)}` : "";
     return {
       type: "done",
       summary: `${bits.join(" · ")}.${note}`,
-      say: `I opened ${shownTitle || "the page"}${bestPrice.price !== undefined ? ` for ${formatPrice(bestPrice.price, bestPrice.currency)}` : ""}.`,
+      say: playing
+        ? `Playing ${shownTitle || "the video"}${priceText}.`
+        : `I opened ${shownTitle || "the page"}${priceText}.`,
     };
   }
 

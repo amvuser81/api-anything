@@ -2,6 +2,7 @@
   "name": "lever",
   "displayName": "Lever job boards",
   "baseUrl": "https://api.lever.co",
+  "genericName": true,
   "description": "Public job boards hosted on Lever (jobs.lever.co/<company>), read through Lever's public postings API: every open posting of a company, and one posting's full description.",
   "operations": [
     {

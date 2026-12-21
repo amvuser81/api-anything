@@ -333,8 +333,11 @@ export function createPilotCatalog(): PilotCatalog {
     const out: string[] = [];
     for (const item of listResolved()) {
       if (!("resolved" in item)) continue;
-      out.push(item.resolved.site.name);
-      if (item.resolved.site.displayName) out.push(item.resolved.site.displayName);
+      const site = item.resolved.site;
+      // An ordinary-word name ("trip", "steam", "apple") needs a domain or "go to" phrase.
+      if (site.genericName) continue;
+      out.push(site.name);
+      if (site.displayName) out.push(site.displayName);
     }
     return out;
   };

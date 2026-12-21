@@ -2,6 +2,7 @@
   "name": "crates",
   "displayName": "crates.io",
   "baseUrl": "https://crates.io",
+  "genericName": true,
   "description": "Search public Rust crates and inspect their releases, dependencies, reverse dependencies and owners, logged out.",
   "operations": [
     {

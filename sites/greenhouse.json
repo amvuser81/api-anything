@@ -2,6 +2,7 @@
   "name": "greenhouse",
   "displayName": "Greenhouse job boards",
   "baseUrl": "https://job-boards.greenhouse.io",
+  "genericName": true,
   "description": "Public Greenhouse-hosted company job boards and job descriptions.",
   "operations": [
     {

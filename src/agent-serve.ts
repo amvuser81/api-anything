@@ -20,14 +20,17 @@ import {
   type AgentViewport,
   DEFAULT_SEARCH_URL,
   isDetailPath,
+  normalizeUrl,
   onSitePage,
   parseAgentTask,
   planAgentStep,
   type ResolvedSite,
   type SitePick,
+  taskMatchesPage,
+  taskWantsPick,
 } from "./agent.js";
 import { defaultOcrEngine, type OcrEngine, ocrStatus, verifyClickWithOcr } from "./agent-ocr.js";
-import { pickFromResult } from "./agent-pick.js";
+import { type PickDetail, pickFromResult } from "./agent-pick.js";
 import { bearerAuth, HttpError, loopbackGuard, requestHost, requestOrigin } from "./http-guard.js";
 import type { PilotCallResult, PilotCatalog, PilotOperationInfo } from "./pilot.js";
 import { createPilotCatalog } from "./pilot-catalog.js";
@@ -43,6 +46,8 @@ const PLAN_BODY_MAX = 1024 * 1024;
 const VERIFY_BODY_MAX = 10 * 1024 * 1024;
 // A site call can climb to api-anything's browser tier; past this the step falls back to the site page.
 const PICK_TIMEOUT_MS = 20_000;
+// A failed or empty pick is tried again after this long, so one timeout does not disable the pick.
+const PICK_FAIL_TTL_MS = 60_000;
 
 export interface AgentEngineOptions {
   catalog?: PilotCatalog;
@@ -57,7 +62,7 @@ export class AgentEngine {
   private searchUrl: string;
   private now: () => Date;
   private siteCache = new Map<string, Promise<ResolvedSite | undefined>>();
-  private pickCache = new Map<string, Promise<SitePick | undefined>>();
+  private pickCache = new Map<string, { promise: Promise<SitePick | undefined>; expiresAt: number }>();
   private siteNames?: string[];
 
   constructor(opts: AgentEngineOptions = {}) {
@@ -93,7 +98,7 @@ export class AgentEngine {
       if (resolved) {
         task.siteUrl = task.siteUrl ?? resolved.baseUrl;
         task.siteName = task.siteName ?? resolved.title ?? resolved.name;
-        const pick = await this.findPick(task, resolved, page);
+        const pick = await this.findPick(task, resolved, page, history);
         return {
           decision: planAgentStep({
             task,
@@ -114,27 +119,60 @@ export class AgentEngine {
    * per site and query. Undefined when the site has no such operation, the call fails or times out,
    * or the task keeps to the site's results page (distance limits, an already open item page).
    */
-  private findPick(task: AgentTask, resolved: ResolvedSite, page: AgentPage): Promise<SitePick | undefined> {
-    if (!resolved.opName || !task.query || task.action === "open") return Promise.resolve(undefined);
-    if (onSitePage(page.url, resolved) && isDetailPath(page.url)) return Promise.resolve(undefined);
+  private findPick(
+    task: AgentTask,
+    resolved: ResolvedSite,
+    page: AgentPage,
+    history: AgentHistoryEntry[],
+  ): Promise<SitePick | undefined> {
+    if (!resolved.opName || !task.query || task.action === "open" || !taskWantsPick(task))
+      return Promise.resolve(undefined);
+    // Distance limits are read from the site's own results cards, which the answer does not carry.
+    if (task.withinMiles !== undefined) return Promise.resolve(undefined);
     // The pick depends on the budget and size too, so each set of limits gets its own answer.
-    const limits = `${task.size ?? ""}|${task.maxPrice ?? ""}|${task.withinMiles ?? ""}`;
+    const limits = `${task.size ?? ""}|${task.maxPrice ?? ""}`;
     const key = `${resolved.name}|${resolved.opName}|${task.query.toLowerCase()}|${limits}`;
-    let pending = this.pickCache.get(key);
-    if (!pending) {
-      pending = this.callPick(task, resolved).catch(() => undefined);
-      this.pickCache.set(key, pending);
+    const cached = this.pickCache.get(key);
+    // A page the pick already opened keeps the remembered pick (title and price) without a new call.
+    const pickedPage = history.some(
+      (h) =>
+        h.type === "action" &&
+        h.action === "navigate" &&
+        h.ok === true &&
+        (h.key ?? "").startsWith("site-pick:") &&
+        Boolean(h.urlAfter) &&
+        normalizeUrl(h.urlAfter!) === normalizeUrl(page.url),
+    );
+    if (cached && cached.expiresAt > this.now().getTime() && pickedPage) return cached.promise;
+    // An open item page that already answers the task needs no pick; an unrelated item or video
+    // page does (a new task started on it goes to its own item or results).
+    if (onSitePage(page.url, resolved) && isDetailPath(page.url) && taskMatchesPage(page, task)) {
+      return Promise.resolve(undefined);
     }
-    return pending;
+    if (cached && cached.expiresAt > this.now().getTime()) return cached.promise;
+    const entry: { promise: Promise<SitePick | undefined>; expiresAt: number } = {
+      promise: Promise.resolve(undefined),
+      expiresAt: Number.POSITIVE_INFINITY,
+    };
+    entry.promise = this.callPick(task, resolved)
+      .catch(() => undefined)
+      .then((pick) => {
+        // A failed or empty pick is retried after a short pause; a good pick stays cached.
+        if (!pick) entry.expiresAt = this.now().getTime() + PICK_FAIL_TTL_MS;
+        return pick;
+      });
+    this.pickCache.set(key, entry);
+    return entry.promise;
   }
 
   private async callPick(task: AgentTask, resolved: ResolvedSite): Promise<SitePick | undefined> {
-    let op: PilotOperationInfo | undefined;
+    let ops: PilotOperationInfo[];
     try {
-      op = this.catalog.operations(resolved.name).find((o) => o.name === resolved.opName);
+      ops = this.catalog.operations(resolved.name);
     } catch {
       return undefined;
     }
+    const op = ops.find((o) => o.name === resolved.opName);
     if (!op?.readOnly) return undefined;
     const search = pickSearchOperation([op], task.query);
     if (!search) return undefined;
@@ -152,6 +190,7 @@ export class AgentEngine {
         baseUrl: resolved.baseUrl,
         hosts: resolved.hosts,
         opName: op.name,
+        details: detailTemplates(ops),
       });
     } catch {
       return undefined;
@@ -175,7 +214,18 @@ export class AgentEngine {
       cached = this.lookupSite(task).catch(() => undefined);
       this.siteCache.set(key, cached);
     }
-    return cached;
+    // The site lookup is cached, but the search URL and operation belong to this task's query.
+    return cached.then((base) => {
+      if (!base) return undefined;
+      if (!task.query || task.action === "open") return base;
+      try {
+        const picked = pickSearchOperation(this.catalog.operations(base.name), task.query);
+        return picked ? { ...base, searchUrl: picked.url, opName: picked.name } : base;
+      } catch {
+        // no spec operations: generic page search still works
+        return base;
+      }
+    });
   }
 
   private async lookupSite(task: AgentTask): Promise<ResolvedSite | undefined> {
@@ -227,30 +277,36 @@ export class AgentEngine {
     const hosts = new Set<string>([domain, ...(chosen?.hosts ?? []).map((h) => h.toLowerCase().replace(/^www\./, ""))]);
     for (const h of [...hosts]) if (h.includes(".")) hosts.add(h.replace(/^www\./, ""));
     if (!title) title = wantedRaw.charAt(0).toUpperCase() + wantedRaw.slice(1);
-    let searchUrl: string | undefined;
-    let opName: string | undefined;
-    if (chosen && task.query && task.action !== "open") {
-      try {
-        const ops = this.catalog.operations(chosen.site);
-        const picked = pickSearchOperation(ops, task.query);
-        if (picked) {
-          searchUrl = picked.url;
-          opName = picked.name;
-        }
-      } catch {
-        // no spec operations: generic page search still works
-      }
-    }
     return {
       name: siteName,
       title,
       baseUrl,
       hosts: [...hosts].filter(Boolean),
       domain,
-      ...(searchUrl ? { searchUrl } : {}),
-      ...(opName ? { opName } : {}),
     };
   }
+}
+
+// Operations that list many items; their one-param URL is not an item page to fill from an id.
+const COLLECTION_OP_RE =
+  /\b(?:search|suggest|suggestions?|autocomplete|list|playlist|playlists|channel|channels|profile|user|users|reviews?|similar|related|browse|category|categories|feed|comments?|episodes?|seasons?|seller|store|shop|artist|album|track|top|trending|popular)\b/i;
+
+/** Read operations whose trigger is one item page URL with a single required id param. */
+function detailTemplates(operations: PilotOperationInfo[]): PickDetail[] {
+  const out: PickDetail[] = [];
+  for (const op of operations) {
+    if (!op.readOnly || !op.triggerUrl) continue;
+    // Decided by the operation's name (getPlaylist, listChannelVideos), not description words.
+    const name = op.name.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+    if (COLLECTION_OP_RE.test(name)) continue;
+    const placeholders = [...new Set([...op.triggerUrl.matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]!))];
+    if (placeholders.length !== 1) continue;
+    const param = placeholders[0]!;
+    const declared = op.params.find((p) => p.name === param);
+    if (!declared?.required) continue;
+    out.push({ template: op.triggerUrl, param });
+  }
+  return out;
 }
 
 function pickSearchOperation(

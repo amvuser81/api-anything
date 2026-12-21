@@ -2,6 +2,7 @@
   "name": "workday",
   "displayName": "Workday careers",
   "baseUrl": "https://workday.wd5.myworkdayjobs.com",
+  "genericName": true,
   "description": "Public job metadata on Workday’s own employer careers tenant, not other employers using Workday.",
   "operations": [
     {

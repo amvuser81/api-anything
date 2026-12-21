@@ -2,6 +2,7 @@
   "name": "kiwi",
   "displayName": "Kiwi.com",
   "baseUrl": "https://www.kiwi.com",
+  "genericName": true,
   "description": "Featured fares and airport details from Kiwi.com's public pages.",
   "operations": [
     {

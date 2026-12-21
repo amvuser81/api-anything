@@ -2,6 +2,7 @@
   "name": "bing",
   "displayName": "Bing",
   "baseUrl": "https://www.bing.com",
+  "genericName": true,
   "description": "Public organic web search results from the signed-out Bing results page.",
   "operations": [
     {

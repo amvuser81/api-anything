@@ -2,6 +2,7 @@
   "name": "apple",
   "displayName": "Apple US public reads",
   "baseUrl": "https://www.apple.com",
+  "genericName": true,
   "description": "Public US iPhone technical specifications from Apple model-family pages. Includes public iPhone, iPad and Mac model-family catalog links. Includes selected public US retail store business details and source-declared opening hours.",
   "operations": [
     {

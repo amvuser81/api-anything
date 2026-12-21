@@ -2,6 +2,7 @@
   "name": "commons",
   "displayName": "Wikimedia Commons",
   "baseUrl": "https://commons.wikimedia.org",
+  "genericName": true,
   "description": "Public Wikimedia Commons image search, file pages and category galleries.",
   "operations": [
     {

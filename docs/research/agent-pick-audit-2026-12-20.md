@@ -1,8 +1,9 @@
 # Browser operator pick audit (2026-12-20)
 
-State: worktree change reviewed by one audit pass (`freebuff-auditor`). No fix from this audit is
-applied yet. Continue from the "Next fixes" list below. The runtime copy in `D:\api-anything` was
-not synced with this change.
+State: fixes from the "Next fixes" list below were applied on 2026-12-21. The YouTube results
+bug (a site search page with no prices went to Google instead of opening its top result) was
+fixed in the same pass. The runtime copy in `D:\api-anything` was synced from this worktree
+after the fixes.
 
 ## What the change does
 
@@ -76,19 +77,93 @@ Scores: SPEC 6/10, DESIGN 5/10, CORRECTNESS 5/10, QUALITY 6/10.
    skip when the tab is already on a site item page. `sites/amazon.md` added an unwrapped line.
    Tests miss the non-detail-path pick page and the leading-name false positives.
 
-## Next fixes (not applied yet)
+## Fixes applied (2026-12-21)
 
-1. Gate the bare leading site-name rule on a shopping/site cue in the rest of the task (cheapest,
-   price, under, size, buy, cart, for sale) so "trip to paris", "apple pie recipe", "target
-   practice" and "steam iron" stay Google tasks. Decide whether "amazon diesel heater" (no cue)
-   should count; the cue gate alone would leave it to Google.
-2. Make a page reached by a `site-pick:` navigate count as the picked/detail page in the planner
-   (so steps 12 and 13 never search away from it), and add a test with `/itm/123456`.
-3. Move the `withinMiles` skip ahead of `catalog.call` (in `findPick`); drop it from the cache key
-   and from `pickFromResult`.
-4. Give failed picks a short TTL (or do not cache failures forever).
-5. In the size-unavailable back choice, ignore `site-pick:` navigate entries so the run goes back
-   to the previous page, then to the site results page (`site-search:`) and tries other results.
-6. Add tests for 1, 2 and 5; mention the leading-name rule and the remembered failure in
-   `docs/PILOT.md`.
-7. Then sync to `D:\api-anything`, rebuild, restart the server and run the Chrome flow live.
+1. Bare leading site name: `stripSitePhrase` now requires a shopping cue word (`SITE_CUE_RE`) in
+   the rest of the task. "trip to paris", "apple pie recipe", "target practice", "steam iron"
+   and "amazon diesel heater" (no cue) stay queries; "amazon cheapest diesel heater" is still the
+   Amazon task. Follow-up: price and distance words (under, price, near me, miles, shipping) were
+   removed from the cue list, so "steam iron under $30", "steam iron price", "apple pie under 30
+   minutes", "target practice near me" and "trip to paris under $1500" stay queries too. Test
+   covers these variants.
+2. A page reached by a `site-pick:` navigate counts as the item page on any URL path
+   (`pickedPage` in `planAgentStep`), so steps 7b, 12 and 13 do not act on it. `DETAIL_PATH_RE`
+   also accepts `/watch`, `/itm/` and `/ip/` pages. Test added with a non-detail path.
+3. Distance tasks skip the site call in `findPick` before `catalog.call`; `withinMiles` was
+   removed from the cache key and from `pickFromResult`. Engine test added.
+4. Failed or empty picks are cached for 60 seconds (`PICK_FAIL_TTL_MS`); good picks stay cached.
+   Engine test added with an injected clock.
+5. The size-unavailable back choice ignores `site-pick:` navigate entries, so the run goes back
+   to the page before the pick and then reaches the site's results page. Test added.
+6. `docs/PILOT.md` describes the leading-name cue rule, the 60 second retry, the results page
+   without prices, and the picked item page.
+7. YouTube bug: `relevantItems` now reads result links on a results route (`isListingRoute`) when
+   the page shows no priced cards, and `candidatesOf` / `linkItemFromElement` keep those links on
+   the same host. A YouTube watch page counts as a detail page. Tests added for the results page
+   and the watch page. Follow-up after review: on a results route priced cards and unpriced links
+   are merged on the page host only; navigation, channel, profile, feed and shorts links are
+   skipped; item links rank before other links; prices are compared only when at least half of
+   the candidates show one; a typo query with no token match falls back to the first item link;
+   steps 12 and 13 are skipped on a results page reached by `site-search:` and the run stops with
+   "could not find a matching result" instead of searching Google. Step 14 reports the pick's
+   price on a picked item page instead of the first amount in the page text. Tests added for
+   guide links, a `$` title plus off-site ad card, the typo query, the empty results page and the
+   picked price.
+8. Open notes: `src/agent.ts` is still large and the ranking in `agent-pick.ts` shares the
+   sort idea with `relevantItems`; `PICK_TIMEOUT_MS` (20 s) is below api-anything's 30 s tier 2
+   budget, so an abandoned call can keep running; live Chrome run is tracked outside this file.
+
+## Follow-up (2026-12-21): bare site names, play, eBay, a new task on an item page
+
+- `stripSitePhrase` accepts any bare leading site name the catalog lists, without a cue word, so
+  `youtube cookie` and `ebay cars` resolve to their sites. Ordinary-word site names are left out
+  of `PilotCatalog.names()` through a new `genericName: true` spec flag (apple, archive,
+  booking, commons, crates, greenhouse, kiwi, lever, steam, target, trip, workday, bing,
+  guardian, meetup), so "trip to paris", "steam iron under $30", "guardian angel meaning",
+  "meetup ideas" and "bing cherries" stay web queries. `search <site> for <query>` names the
+  site too.
+- `parseAgentTask` reads a `play`/`watch` command at the end (`youtube cookie play`, `youtube
+  horses play`, "go to youtube and search for cars then play me a video") or before the query
+  (`play youtube cookie`, `youtube play cookie`, "go to youtube and play cars", "play horses on
+  youtube") into `task.play` and strips it from the query. `play` counts only when the task names
+  a site; `playstation`, `replay` and `cats play` keep it in the query. A play command makes the
+  action `find`.
+- `taskWantsPick` limits the api-anything pick and result clicking to tasks that ask for one item
+  or video. A plain `{site} {query}` task stops on the site's results page with "Showing {site}
+  results for …" and does not call the site operation. Such a task is never settled on a matching
+  video page and never opens a single Google site result: steps 4b and 5 send it to the site's
+  results URL.
+- Step 4b: on a page of the named site that does not answer the query (another video, another
+  results query, a home page), the planner opens the pick or navigates straight to the site's
+  results URL; steps 4b and 7b share one helper (`openPickOrResults`). `findPick` no longer
+  skips every detail page: only an item page that names the query skips the call, so a new task
+  on an old video page gets its own video. `onTaskPage` compares a results page's URL query (`k`,
+  `q`, `search_query`, `_nkw`, ...) with the task query. `tokenScore` now matches plural query
+  words against singular page words without junk stems (`horses` -> `horse`, `watches` -> `watch`).
+- `pickFromResult` fills a single-id item URL template from an `id` field when the answer has no
+  link: `detailTemplates` reads read-only triggers with one required placeholder whose operation
+  name is not a collection (YouTube `getVideo`: `watch?v={videoId}`). The planner does not press
+  play; it relies on the watch page's autoplay. `youtube cookie play`,
+  `youtube horses play` and the "cars then play me a video" phrase now navigate directly to a
+  watch URL; a picked watch page reports "Playing “…”".
+- `sites/ebay.json` adds a read-only `search` op with trigger `https://www.ebay.com/sch/i.html?_nkw={q}`
+  so the catalog knows eBay and the planner opens results directly. eBay answers automated
+  requests from this machine with HTTP 403, so the op and its HTML recipe are unverified live
+  (noted in `sites/ebay.md`); the planner falls back to the results page and opens the best
+  matching item.
+- `resolveSite` caches the site lookup but recomputes `searchUrl` and `opName` for each task's
+  query, so a later task on the same site never reuses the first task's search URL.
+- Follow-up after the audit pass: the parser accepts `play` before the query and `search <site>
+  for <query>`, and `play` outranks the open verb; plain browse tasks no longer stop on a matching
+  detail page or on a Google site result; `genericName` also covers bing, guardian and meetup;
+  `detailTemplates` decides by operation name (camel-case words), not description text; the
+  pick/results navigation is shared by steps 4b and 7b; `hasToken` drops only real plural endings;
+  docs say the planner does not press play or confirm playback.
+- Verified: `npm run check`, `test/agent.test.ts`, `test/pilot.test.ts` and `test/registry.test.ts`
+  pass. Live engine plan with the real catalog (Google start page): `youtube cookie` → results
+  URL in 0.0 s with no site call; `youtube cookie play` → watch URL for "R. Kelly - Cookie
+  (Lyrics)" (3.1 s); `youtube horses play` → watch URL for "Out of Hundreds of Wild Horses, One
+  Stood Out…" (1.0 s); "go to youtube and search for cars then play me a video" → watch URL for
+  a Pixar Cars episode (1.9 s); `ebay cars` → eBay results URL in 0.0 s; `ebay find a chevy
+  tahoe` → eBay results URL after the failed call (14.7 s); "trip to paris" and "steam iron" →
+  Google searches.

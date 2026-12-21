@@ -2,6 +2,7 @@
   "name": "steam",
   "displayName": "Steam",
   "baseUrl": "https://store.steampowered.com",
+  "genericName": true,
   "description": "Public Steam storefront product search without an API key.",
   "operations": [
     {

@@ -2,6 +2,7 @@
   "name": "trip",
   "displayName": "Trip.com",
   "baseUrl": "https://www.trip.com",
+  "genericName": true,
   "description": "Public destination hotel lists from Trip.com landing pages, without dates or live availability.",
   "operations": [
     {

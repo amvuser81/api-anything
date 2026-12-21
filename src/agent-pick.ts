@@ -3,8 +3,7 @@
  * Generic over the answer's shape: a list (or nested lists) of objects with a title, a link on
  * the site and, for priced items, a price. Relevance comes first, then a contiguous phrase match
  * (so "diesel heater" prefers "VEVOR Diesel Heater" over "Engine Block Heater ... Diesel"), then
- * the lowest price. A size-named pack count ("14 pairs") sorts after size labels, and distance
- * tasks keep to the site's results page because the answer carries no distance.
+ * the lowest price. A size-named pack count ("14 pairs") sorts after size labels.
  */
 import {
   type AgentTask,
@@ -50,6 +49,14 @@ export interface PickOptions {
   baseUrl: string;
   hosts: string[];
   opName: string;
+  /** Item-page URL templates from the site's read operations, for answers that carry an id but no link. */
+  details?: PickDetail[];
+}
+
+/** One URL template and the single required param it fills, e.g. a video watch URL from a video id. */
+export interface PickDetail {
+  template: string;
+  param: string;
 }
 
 function titleOf(obj: Record<string, unknown>): string {
@@ -85,8 +92,42 @@ function priceOf(obj: Record<string, unknown>): { price?: number; currency?: str
   return {};
 }
 
-/** Every object in the answer that has a title and a link field, at most MAX_OBJECTS deep-first. */
-function objectsOf(data: unknown): Record<string, unknown>[] {
+/** A URL-safe id value from a result field, or undefined for text with spaces or punctuation. */
+function idValue(value: unknown): string | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const raw = String(value).trim();
+  return /^[A-Za-z0-9._~-]{1,120}$/.test(raw) ? raw : undefined;
+}
+
+/**
+ * Fill an item-page URL template (for example a watch URL) from an item's id field when the
+ * answer has no link. An exact param name matches first; a param ending in "id" (videoId,
+ * productId) can fill from an "id" field.
+ */
+function detailLinkOf(obj: Record<string, unknown>, details: PickDetail[]): string | undefined {
+  if (!details.length) return undefined;
+  const fields = Object.entries(obj).flatMap(([key, value]) => {
+    const v = idValue(value);
+    return v === undefined ? [] : [{ key: key.toLowerCase().replace(/[^a-z0-9]/g, ""), value: v }];
+  });
+  if (!fields.length) return undefined;
+  for (const detail of details) {
+    if (!detail.template.includes(`{${detail.param}}`)) continue;
+    const param = detail.param.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!param) continue;
+    const hit =
+      fields.find((f) => f.key === param) ??
+      (param.length > 2 && param.endsWith("id") ? fields.find((f) => f.key === "id") : undefined);
+    if (!hit) continue;
+    const filled = detail.template.split(`{${detail.param}}`).join(encodeURIComponent(hit.value));
+    if (filled.includes("{") && /\{[a-zA-Z0-9_]+\}/.test(filled)) continue;
+    return filled;
+  }
+  return undefined;
+}
+
+/** Every object in the answer that has a title and a link (or fillable item id), at most MAX_OBJECTS deep-first. */
+function objectsOf(data: unknown, details: PickDetail[]): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   const seen = new Set<unknown>();
   const walk = (value: unknown, depth: number) => {
@@ -97,7 +138,7 @@ function objectsOf(data: unknown): Record<string, unknown>[] {
       return;
     }
     const obj = value as Record<string, unknown>;
-    if (linkOf(obj) && titleOf(obj)) {
+    if (titleOf(obj) && (linkOf(obj) || detailLinkOf(obj, details))) {
       out.push(obj);
       return;
     }
@@ -109,15 +150,14 @@ function objectsOf(data: unknown): Record<string, unknown>[] {
 
 /** Pick the item to open from an operation's data, or undefined when none fits the task. */
 export function pickFromResult(data: unknown, task: AgentTask, opts: PickOptions): SitePick | undefined {
-  // Distance limits are read from the site's own results cards, which the answer does not carry.
-  if (task.withinMiles !== undefined) return undefined;
   const tokens = queryTokens(task.query);
   const phrase = tokens.join(" ");
   const seen = new Set<string>();
+  const details = opts.details ?? [];
   const cands: { pick: SitePick; relevance: number; sponsored: boolean; counted: boolean; phrased: boolean }[] = [];
-  for (const obj of objectsOf(data)) {
+  for (const obj of objectsOf(data, details)) {
     const title = titleOf(obj);
-    const rawLink = linkOf(obj);
+    const rawLink = linkOf(obj) ?? detailLinkOf(obj, details);
     if (!title || !rawLink) continue;
     let url: string;
     try {

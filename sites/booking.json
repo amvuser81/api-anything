@@ -1,6 +1,7 @@
 {
   "name": "booking",
   "baseUrl": "https://www.booking.com",
+  "genericName": true,
   "operations": [
     {
       "name": "searchHotels",
