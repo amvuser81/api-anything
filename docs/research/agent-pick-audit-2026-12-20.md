@@ -147,10 +147,11 @@ Scores: SPEC 6/10, DESIGN 5/10, CORRECTNESS 5/10, QUALITY 6/10.
   `youtube horses play` and the "cars then play me a video" phrase now navigate directly to a
   watch URL; a picked watch page reports "Playing “…”".
 - `sites/ebay.json` adds a read-only `search` op with trigger `https://www.ebay.com/sch/i.html?_nkw={q}`
-  so the catalog knows eBay and the planner opens results directly. eBay answers automated
-  requests from this machine with HTTP 403, so the op and its HTML recipe are unverified live
-  (noted in `sites/ebay.md`); the planner falls back to the results page and opens the best
-  matching item.
+  so the catalog knows eBay and the planner opens results directly. Plain requests from this
+  machine (curl, Node fetch, headless Chrome) get HTTP 403, but the browser operator's
+  page-context call in the user's Chrome works: the HTML recipe reads `ul.srp-results > li.s-card`
+  (older `li.s-item`) cards, the first span of `.s-card__title` (skips the clipped "Opens in a
+  new window or tab" text) and `.s-card__price`. No check row is claimed (see `sites/ebay.md`).
 - `resolveSite` caches the site lookup but recomputes `searchUrl` and `opName` for each task's
   query, so a later task on the same site never reuses the first task's search URL.
 - Follow-up after the audit pass: the parser accepts `play` before the query and `search <site>
@@ -167,3 +168,20 @@ Scores: SPEC 6/10, DESIGN 5/10, CORRECTNESS 5/10, QUALITY 6/10.
   a Pixar Cars episode (1.9 s); `ebay cars` → eBay results URL in 0.0 s; `ebay find a chevy
   tahoe` → eBay results URL after the failed call (14.7 s); "trip to paris" and "steam iron" →
   Google searches.
+- Live Chrome side-panel run (runtime copy `D:\api-anything`, extension server port 8790, normal
+  Chrome window): from a YouTube watch page "go to youtube and search for horses" opened "Out of
+  Hundreds of Wild Horses, One Stood Out…" directly (playing, no results or Google page);
+  "youtube cookie" opened YouTube results for cookie and stopped with "Showing YouTube results
+  for “cookie”" (no pick, no video); "youtube cookie play" opened "R. Kelly - Cookie (Lyrics)"
+  with "Playing …"; "youtube horses play" from that watch page opened the horses video with
+  "Playing …"; "go to youtube and search for cars then play me a video" opened "Cars On The
+  Road … | Pixar Cars" with "Playing …"; "ebay cars" from a YouTube watch page and again from
+  an eBay item page opened "Cars for sale | eBay" with "Showing eBay results for “cars”";
+  "ebay find a chevy tahoe" from the eBay results page opened the 2017 Chevrolet Tahoe K1500 LS
+  listing (`/itm/147737818851`, a $1.00 placeholder price) directly in about 14 s, and again in
+  about 13 s after the title-selector fix (clean title, no "Opens in a new window or tab"
+  suffix). Every task stayed in the same tab and opened no intermediate Google, results or item
+  pages.
+- Not verified: playback beyond autoplay (the planner does not press play), other eBay queries
+  or listings, and `test/cli.test.ts` (timed out in this environment before the rebase and was
+  not rerun).

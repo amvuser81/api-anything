@@ -37,9 +37,9 @@
         "format": "html",
         "contentType": "text/html; charset=utf-8",
         "html": {
-          "items": "li.s-card, li.s-item",
+          "items": "ul.srp-results > li.s-card, ul.srp-results > li.s-item",
           "fields": {
-            "title": ".s-card__title, .s-item__title",
+            "title": ".s-card__title > span:first-child, .s-item__title",
             "price": ".s-card__price, .s-item__price",
             "url": "a[href*=\"/itm/\"]@href"
           }

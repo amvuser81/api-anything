@@ -6,15 +6,17 @@ eBay search results. No account is needed.
 
 ## Maintainer notes
 
-Not verified live. On 2026-12-21 eBay answered automated requests from this machine with HTTP 403
-("Error Page | eBay") for the home page and the search URL, over plain HTTP and headless Chrome
-alike. `api-anything call ebay search "q=chevy tahoe"` and `api-anything verify ebay` could not be
-checked against a live answer, and no check row is claimed for the op.
+Verified on 2026-12-21 through the browser operator (page-context call in a normal Chrome tab):
+`ebay find a chevy tahoe` parsed the search cards and opened a 2017 Chevrolet Tahoe listing
+`/itm/147737818851` from the results page. Plain requests from this machine (curl, Node fetch,
+headless Chrome) still get HTTP 403 ("Error Page | eBay"), so `api-anything call ebay search`
+from a terminal and `api-anything verify ebay` remain unchecked and no check row is claimed.
 
-The HTML recipe follows eBay's 2025-2026 search markup as described in public scraper references:
-cards are `li.s-card` (older pages: `li.s-item`), title `.s-card__title` (`.s-item__title`), price
-`.s-card__price` (`.s-item__price`), and the listing link is the card's first `a[href*="/itm/"]`.
-If the recipe misses, the call reports drift or no items and the browser operator still opens the
-trigger's results URL in Chrome, so the pilot's eBay search does not depend on the recipe. Before
-relying on the API operation or sharing it, run a call from a network eBay answers and fix the
-selectors or add a `checks` row if needed.
+The HTML recipe matches eBay's 2025-2026 search markup as seen live: cards are direct children
+`li.s-card` of `ul.srp-results` (older pages: `li.s-item`), title is the first span of
+`.s-card__title` (`.s-item__title` on older pages; the second span is the clipped "Opens in a new
+window or tab" text), price is `.s-card__price` (`.s-item__price`), and the listing link is the
+card's first `a[href*="/itm/"]`. Some search pages also carry two hidden "Shop on eBay"
+template cards (`/itm/123456`) before the real results; they never match a task query. If the
+recipe misses, the call reports drift or no items and the browser operator still opens the
+trigger's results URL in Chrome, so the pilot's eBay search does not depend on the recipe.
